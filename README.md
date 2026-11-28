@@ -26,7 +26,7 @@
 
 No Python, Git or terminal needed — the release is a self-contained package.
 
-1. **Download** [`MammouthDefroster9000-v0.9.0-windows-x64.zip`](https://github.com/hellforgex/Mammouth-Defroster-9000/releases/latest) (~133 MB).
+1. **Download** [`MammouthDefroster9000-v0.9.1-windows-x64.zip`](https://github.com/hellforgex/Mammouth-Defroster-9000/releases/latest) (~133 MB).
 2. **Extract** it anywhere, e.g. `C:\MammouthDefroster9000`.
 3. **Start** `start_gui.bat` (or `MammouthDefroster9000.exe`).
 4. **Pick an exposure mode** ([see below](#-exposure-modes)) and click **`▶ Start Server`**.
@@ -35,11 +35,16 @@ No Python, Git or terminal needed — the release is a self-contained package.
 
 ## 🔗 Connect to ChatGPT, Claude, Gemini or Mammouth.ai
 
-### Google Gemini (Developer Mode / OAuth 2.1 — Works in EU/DE via English Profile)
-> **Important for EU / Germany / non-US users:** Google hides custom MCP connectors on localized (e.g. German) Gemini pages. Defrostr's built-in **✨ Gemini Web** tab runs in an isolated English (`en-US`) WebView2 profile pointing directly to `https://gemini.google.com/devmode?hl=en` — and automatically returns to `/devmode?hl=en` after Google sign-in — so MCP connectors stay unlocked!
+### Google Gemini (Developer Mode / OAuth 2.1 — Works in Some Countries via English Profile)
+> **Important for users in some countries (no separate Dev Account required):** Google hides custom MCP connectors on localized Gemini UIs in some countries. Defrostr's built-in **✨ Gemini Web** tab runs in an isolated English (`en-US`) WebView2 profile pointing directly to `https://gemini.google.com/devmode?hl=en` — and automatically locks Gemini UI routes to `?hl=en` — so MCP connectors stay unlocked for any personal 18+ Google account!
+
+**Unlock prerequisites (one-time in Google Gemini):**
+- Use a **personal 18+ Google account** (Work/School Google Workspace accounts may restrict custom apps unless enabled by an admin).
+- Turn **ON** **Gemini Apps Activity** (*Keep Activity*): Gemini bottom-left **⚙️ Settings → Activity → Turn on**.
+- Enable **Gemini Apps Developer Mode** via **⚙️ Settings → Gemini Apps Developer Mode** (or go straight to `https://gemini.google.com/devmode?hl=en`).
 
 1. Start a public HTTPS tunnel (e.g., **Tailscale Funnel** or **Cloudflare Tunnel**) and click **`✨ Gemini URL`** on the Dashboard.
-2. Open the built-in **✨ Gemini Web** tab (or click **`🌐 Open in Browser`** on its toolbar if you are already signed into Google in your regular desktop browser — that opens [`https://gemini.google.com/devmode?hl=en`](https://gemini.google.com/devmode?hl=en) immediately; inside Defrostr, you can also click **`🧪 DevMode`** anytime after signing in if Google redirects to `/app`). Make sure Gemini Apps Activity is turned on and you use a personal 18+ Google account.
+2. Open the built-in **✨ Gemini Web** tab (or click **`🌐 Open in Browser`** on its toolbar if you are already signed into Google in your regular desktop browser — that opens [`https://gemini.google.com/devmode?hl=en`](https://gemini.google.com/devmode?hl=en) immediately; inside Defrostr, you can also click **`🧪 DevMode`** anytime).
 3. In **Choose an app**, click **`+ Create new`**, paste the copied `/mcp` URL, and leave **OAuth Client ID & Secret** blank (Defrostr uses Dynamic Client Registration + PKCE `S256`).
 4. Click **Connect**, enter your **Bearer API Key** from the Dashboard on Defrostr's OAuth dialog, and click **Allow Access**.
 
@@ -107,10 +112,13 @@ Tunnels are **never started automatically** unless you enable `auto_tunnel` your
 
 ---
 
-## ✨ What's New in v0.9.0 (Cumulative since v0.8.2)
+## ✨ What's New in v0.9.1 (Cumulative since v0.8.2)
 
+- **Gemini Unlock Header Banner & Global "Some Countries" Onboarding (v0.9.1):**
+  - Added an inline dismissible setup guide right inside the `✨ Gemini Web` header banner (`gemini_hint_bar`) and `✨ Gemini URL` dialog clarifying that no separate Google Developer account is required — any personal 18+ Google account works by enabling *Gemini Apps Activity* (`⚙️ Settings → Activity`) and *Gemini Apps Developer Mode* (`⚙️ Settings → Gemini Apps Developer Mode` at `?hl=en`).
+  - Replaced region-specific wording (`EU/DE`) across the app and docs with clear `"some countries"` guidance covering all localized Gemini regions.
 - **Built-In Google Gemini WebApp (`✨ Gemini Web`) & English Profile (v0.9.0):**
-  - Added a dedicated **✨ Gemini Web** cockpit tab with an isolated `en-US` WebView2 profile (`./data/gemini_browser_profile`), launching directly at `https://gemini.google.com/devmode?hl=en` with a toolbar **`🧪 DevMode`** shortcut so EU/non-US users can unlock Gemini Developer Mode MCP connectors effortlessly.
+  - Added a dedicated **✨ Gemini Web** cockpit tab with an isolated `en-US` WebView2 profile (`./data/gemini_browser_profile`), launching directly at `https://gemini.google.com/devmode?hl=en` with sticky `?hl=en` routing and a toolbar **`🧪 DevMode`** shortcut so users in some countries with localized UI restrictions can unlock Gemini Developer Mode MCP connectors effortlessly.
   - Added exact Google Gemini OAuth 2.1 callback validation (`oauth-redirect.googleusercontent.com`, `oauth-redirect-sandbox.googleusercontent.com`, `oauth-redirect-test.googleusercontent.com`, `vertexaisearch.cloud.google.com`, `gemini.google.com`), CORS/CSP `frame-ancestors`, a **`✨ Gemini URL`** 1-click onboarding dialog, Quill editor prompt injection, and `gemini_web` scheduled task support.
 
 Since `v0.7.5`, Defroster has expanded into a multi-assistant cockpit with a streamlined 42-tool MCP architecture and tighter secret hygiene:

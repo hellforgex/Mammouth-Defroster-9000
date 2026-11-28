@@ -47,17 +47,18 @@ class TestGeminiWebAppIntegrationV090(unittest.TestCase):
 
     def test_version_alignment_v090(self):
         """Verify version strings across gui, server, pyproject, build.bat, CHANGELOG, and README match v0.9.0."""
-        self.assertEqual(gui.APP_VERSION, "v0.9.0")
-        self.assertIn("v0.9.0", server.mcp.instructions or "")
+        self.assertEqual(gui.APP_VERSION, "v0.9.1")
+        self.assertIn("v0.9.1", server.mcp.instructions or "")
 
         pyproject = (SRC_DIR / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.9.0"', pyproject)
+        self.assertIn('version = "0.9.1"', pyproject)
 
         build_bat = (SRC_DIR / "build.bat").read_text(encoding="utf-8")
-        self.assertIn("MammouthDefroster9000-v0.9.0-windows-x64.zip", build_bat)
-        self.assertIn("MammouthDefroster9000-v0.9.0", build_bat)
+        self.assertIn("MammouthDefroster9000-v0.9.1-windows-x64.zip", build_bat)
+        self.assertIn("MammouthDefroster9000-v0.9.1", build_bat)
 
         changelog = (SRC_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertLess(changelog.index("## [0.9.1]"), changelog.index("## [0.9.0]"))
         self.assertLess(changelog.index("## [0.9.0]"), changelog.index("## [0.8.2]"))
 
     def test_config_defaults_include_gemini_english_profile(self):
@@ -302,6 +303,15 @@ class TestGeminiWebAppIntegrationV090(unittest.TestCase):
             self.assertEqual(app.gemini_browser.browser_language, "en-US")
             self.assertTrue(hasattr(app.gemini_browser, "gemini_hint_bar"))
             self.assertFalse(hasattr(app.chatgpt_browser, "gemini_hint_bar"))
+            hint_texts = [
+                w.cget("text")
+                for w in app.gemini_browser.gemini_hint_bar.winfo_children()
+                if hasattr(w, "cget")
+            ]
+            hint_combined = " ".join(str(t) for t in hint_texts)
+            self.assertIn("some countries", hint_combined)
+            self.assertIn("Gemini Apps Activity", hint_combined)
+            self.assertIn("Gemini Apps Developer Mode", hint_combined)
 
             # Verify sticky ?hl=en rewriting & post-login redirect detection for Gemini English UI
             app.gemini_browser._gemini_saw_auth = False
@@ -364,6 +374,9 @@ class TestGeminiWebAppIntegrationV090(unittest.TestCase):
                 mock_info.assert_called_once()
                 msg_body = mock_info.call_args[0][1]
                 self.assertIn("devmode?hl=en", msg_body)
+                self.assertIn("some countries", msg_body)
+                self.assertIn("Gemini Apps Activity", msg_body)
+                self.assertIn("Gemini Apps Developer Mode", msg_body)
                 self.assertIn("+ Create new", msg_body)
                 self.assertIn("Open in Browser", msg_body)
                 self.assertIn("🧪 DevMode", msg_body)
@@ -374,7 +387,7 @@ class TestGeminiWebAppIntegrationV090(unittest.TestCase):
     def test_defrostr_rebrand_and_tagline_across_server_and_tray(self):
         """Verify Defrostr rebrand across FastMCP metadata, OAuth consent UI, and Tray Manager."""
         self.assertEqual(server.mcp.name, "Defrostr")
-        self.assertIn("Defrostr (v0.9.0)", server.mcp.instructions or "")
+        self.assertIn("Defrostr (v0.9.1)", server.mcp.instructions or "")
 
         client = TestClient(server.app)
         reg = client.post(
@@ -417,7 +430,7 @@ class TestGeminiWebAppIntegrationV090(unittest.TestCase):
 
         app = gui.MammouthControlCenter()
         try:
-            self.assertEqual(app.title(), "Defrostr ❄️🔥 (v0.9.0)")
+            self.assertEqual(app.title(), "Defrostr ❄️🔥 (v0.9.1)")
             self.assertTrue(hasattr(app, "tab_security"))
             self.assertIn("🛡️ Security", app._nav_buttons)
             self.assertIn("⚙️ Settings", app._nav_buttons)

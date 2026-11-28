@@ -605,7 +605,6 @@ class MammouthBrowserFrame(ctk.CTkFrame):
         if self.brand_name == "Gemini":
             self.gemini_hint_bar = ctk.CTkFrame(
                 self,
-                height=28,
                 corner_radius=0,
                 fg_color=("#EFF6FF", "#162032"),
                 border_width=0
@@ -613,11 +612,17 @@ class MammouthBrowserFrame(ctk.CTkFrame):
             self.gemini_hint_bar.pack(fill="x", padx=0, pady=0)
             ctk.CTkLabel(
                 self.gemini_hint_bar,
-                text="💡 Gemini hides custom MCP tools in German UI — Defrostr keeps this tab in English (?hl=en). Click 🧪 DevMode to configure MCP, or 🌐 Open in Browser if signed in there.",
+                text=(
+                    "💡 In some countries, Gemini hides custom MCP in localized UIs — Defrostr locks this tab to English (?hl=en). "
+                    "To unlock MCP (no separate Dev Account needed): 1) Use a personal 18+ Google account & turn ON Gemini Apps Activity (⚙️ Settings → Activity)  "
+                    "2) Open 🧪 DevMode above (or 🌐 Open in Browser if signed in there) → ⚙️ Settings → Gemini Apps Developer Mode → + Create new (/mcp URL, Client ID/Secret blank)."
+                ),
                 font=ctk.CTkFont(size=11),
                 text_color=("#1E3A8A", "#93C5FD"),
-                anchor="w"
-            ).pack(side="left", padx=10, pady=3)
+                anchor="w",
+                justify="left",
+                wraplength=1040,
+            ).pack(side="left", fill="x", expand=True, padx=10, pady=5)
             ctk.CTkButton(
                 self.gemini_hint_bar,
                 text="✕",
@@ -629,7 +634,7 @@ class MammouthBrowserFrame(ctk.CTkFrame):
                 text_color=("#1E3A8A", "#93C5FD"),
                 font=ctk.CTkFont(size=11, weight="bold"),
                 command=lambda: self.gemini_hint_bar.pack_forget()
-            ).pack(side="right", padx=6, pady=3)
+            ).pack(side="right", padx=6, pady=4)
 
         # 2. Native Win32 viewport container (plain tk.Frame without an internal canvas)
         # to ensure zero Z-order collisions with the child WinForms/WebView2 HWND.

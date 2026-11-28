@@ -250,7 +250,7 @@ THEME_TEXT_MUTED = ("#754533", "#A89F97")         # Muted warm stone text
 THEME_CONSOLE_BG = "#19191C"                      # Rich dark warm charcoal console
 
 HOSTS_FILE = BASE_DIR / "hosts.json"
-APP_VERSION = "v0.9.0"
+APP_VERSION = "v0.9.1"
 
 
 
@@ -6062,13 +6062,15 @@ class MammouthControlCenter(ctk.CTk):
         messagebox.showinfo(
             "Gemini Developer Mode Connector URL Copied",
             f"Copied MCP Endpoint URL to clipboard:\n\n{url}{warn}\n\n"
-            "How to connect in Google Gemini (EU / DE & Global):\n"
-            "• Gemini hides custom MCP servers in German/localized UIs — they only appear & run in English (?hl=en):\n"
+            "How to unlock & connect in Google Gemini (any personal Google account — no separate Dev Account needed):\n"
+            "• In some countries, localized Gemini UIs hide custom MCP servers — they appear & run in English (?hl=en):\n"
             "  https://gemini.google.com/devmode?hl=en\n"
-            "• Tip: Defrostr's ✨ Gemini Web tab keeps ?hl=en active automatically across page loads & Google sign-in.\n"
-            "  Click 🧪 DevMode to configure MCP inside Defrostr, or 🌐 Open in Browser if signed into Google externally.\n\n"
-            "Steps:\n"
-            "1. Open Developer Mode: https://gemini.google.com/devmode?hl=en (via 🧪 DevMode or 🌐 Open in Browser)\n"
+            "• Unlock checklist (one-time per Google account):\n"
+            "  1. Sign in with a personal 18+ Google account (Workspace/school accounts may require admin approval).\n"
+            "  2. In Gemini bottom-left ⚙️ Settings → Activity, turn ON 'Gemini Apps Activity' (Keep Activity).\n"
+            "  3. Open Developer Mode via ⚙️ Settings → 'Gemini Apps Developer Mode' (or click 🧪 DevMode / 🌐 Open in Browser).\n\n"
+            "Steps to connect Defrostr:\n"
+            "1. Open https://gemini.google.com/devmode?hl=en (via 🧪 DevMode or 🌐 Open in Browser)\n"
             "2. In 'Choose an app' click '+ Create new'\n"
             "3. Paste this /mcp URL (leave OAuth Client ID & Secret blank — Defrostr uses automatic DCR + PKCE S256)\n"
             "4. Click Connect — when Defrostr's OAuth screen opens, paste your Bearer API Key (from Dashboard -> Copy Key) and click Allow Access.",
@@ -7734,7 +7736,7 @@ class MammouthControlCenter(ctk.CTk):
         self.entry_gemini_language.pack(side="left", padx=(0, 8))
         ctk.CTkLabel(
             f_br_gm,
-            text="EU/DE tip: keep ?hl=en + en-US for Developer Mode MCP",
+            text="In some countries, keep ?hl=en + en-US for Developer Mode MCP",
             font=ctk.CTkFont(size=11),
             text_color=THEME_TEXT_MUTED
         ).pack(side="left")

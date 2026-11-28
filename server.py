@@ -136,7 +136,7 @@ from modules.google_drive import (
 # Initialize FastMCP Server with streamlined 42-tool capability surface
 mcp = FastMCP(
     name="Defrostr",
-    instructions="""Defrostr (v0.9.0): Streamlined Windows Cockpit & Tool Hub for ChatGPT, Claude, Gemini, and Mammouth.ai.
+    instructions="""Defrostr (v0.9.1): Streamlined Windows Cockpit & Tool Hub for ChatGPT, Claude, Gemini, and Mammouth.ai.
 Core capabilities (42 consolidated tools total across all 16 modules):
 - Files & Code Search: 'file_read', 'file_write', 'file_replace_chunk', 'file_search_text', 'directory_list', 'workspace_code_search'
 - Shell & Apps: 'powershell_exec' (PowerShell/CMD), 'desktop_open', 'process_manage'

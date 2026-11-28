@@ -2,11 +2,17 @@
 
 > **Every AI. One Local Bridge. Zero Lock-In.** — Multi-AI Desktop Cockpit & FastMCP Server for **ChatGPT**, **Claude**, **Google Gemini**, and **Mammouth.ai**  
 > **Target OS:** Windows 11 / Windows 10 (x64)  
-> **Current Version:** **v0.9.0**
+> **Current Version:** **v0.9.1**
 
 ---
 
-## 🚀 What's New in v0.9.0 — `v0.9.0 - Mammouth Defroster 9000` (Defrostr)
+## 🚀 What's New in v0.9.1 — `v0.9.1 - Mammouth Defroster 9000` (Defrostr)
+
+> `v0.9.1` adds a clear inline Gemini MCP unlock checklist directly inside the `✨ Gemini Web` header banner and `✨ Gemini URL` dialog (clarifying that no separate Developer account is needed — any personal 18+ Google account works via *Gemini Apps Activity* + *Gemini Apps Developer Mode*) and replaces narrow `EU/DE` references with global `"some countries"` wording.
+
+---
+
+## 📜 Previous Release: v0.9.0 — `v0.9.0 - Mammouth Defroster 9000` (Defrostr)
 
 > **Welcome to Defrostr!**  
 > `v0.9.0` rebrands the cockpit to **Defrostr**, adds a built-in **✨ Gemini Web** tab with an isolated English (`en-US`) WebView2 profile and direct `gemini.google.com/devmode?hl=en` onboarding, introduces **selectable provider tabs** in Settings, and unifies every security toggle into a dedicated **🛡️ Security** tab.
@@ -16,7 +22,7 @@
 | Area | What changed for you |
 | :--- | :--- |
 | ❄️ **Defrostr Rebrand** | Clean **Defrostr** identity across the Cockpit, Splash Screen, System Tray, and OAuth consent pages while staying 100% compatible with existing configs, tokens, and updates. |
-| ✨ **Gemini Web Tab (`en-US` Profile)** | Isolated `./data/gemini_browser_profile` with WebView2 `Language="en-US"`, post-login auto-return to `/devmode?hl=en`, toolbar **`🧪 DevMode`** + **`🌐 Open in Browser`** tip bar so EU/DE accounts unlock Developer Mode MCP connectors smoothly. |
+| ✨ **Gemini Web Tab (`en-US` Profile)** | Isolated `./data/gemini_browser_profile` with WebView2 `Language="en-US"`, sticky `?hl=en` routing, post-login auto-return to `/devmode?hl=en`, toolbar **`🧪 DevMode`** + **`🌐 Open in Browser`**, and an inline unlock guide banner so accounts in some countries can enable Developer Mode MCP smoothly. |
 | 🎛️ **Selectable Provider Tabs** | Choose in **Settings → In-App Browsers** which provider tabs (`ChatGPT`, `Claude`, `Gemini`, `Mammouth AI`) are visible across the Navigation Rail, Header, and Dashboard. |
 | 🛡️ **Dedicated Security Tab** | Consolidated Auth/Tokens, Workspace Sandbox, Secret-File Shield, Admin Shell & Download controls, Vision Consent Gate, and LAN TLS into one dedicated **🛡️ Security** tab. |
 | 🔐 **Gemini OAuth 2.1 & CORS/CSP** | Exact-host validation for `oauth-redirect*.googleusercontent.com`, `vertexaisearch.cloud.google.com`, and `gemini.google.com` with RFC 7591 DCR + PKCE `S256` and **`✨ Gemini URL`** 1-click setup instructions. |
