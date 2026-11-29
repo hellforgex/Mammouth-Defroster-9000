@@ -18,6 +18,7 @@ if sys.platform == "win32":
         pass
 
 import re
+import copy
 import json
 import time
 import shutil
@@ -72,7 +73,23 @@ if (BASE_DIR / "modules").exists() and str(BASE_DIR / "modules") not in sys.path
 from config import load_config, save_config, get_lan_ip, generate_secure_token, _encrypt_dpapi, _decrypt_dpapi
 from server import build_app
 from modules.embedded_browser import MammouthBrowserFrame
+from modules.agent_hub import (
+    AGENT_HUB_TAB_KEY,
+    enabled_agents as agent_hub_enabled_agents,
+    format_sign_in_command,
+    get_active_agent,
+    get_agent,
+    normalize_agent_hub,
+    parse_agent_target,
+    remove_agent,
+    resolve_profile_dir,
+    run_sign_in_command,
+    slugify_agent_id,
+    upsert_agent,
+    validate_agent_url,
+)
 from modules.updater import check_for_update, download_and_verify_update, apply_update_and_restart
+from modules.tab_control import get_hub as get_tab_control_hub
 from modules.task_scheduler import (
     scheduler_create_task,
     scheduler_list_tasks,
@@ -250,7 +267,7 @@ THEME_TEXT_MUTED = ("#754533", "#A89F97")         # Muted warm stone text
 THEME_CONSOLE_BG = "#19191C"                      # Rich dark warm charcoal console
 
 HOSTS_FILE = BASE_DIR / "hosts.json"
-APP_VERSION = "v0.9.1"
+APP_VERSION = "v0.9.3"
 
 
 
@@ -410,21 +427,254 @@ class GuiLogHandler(logging.Handler):
             pass
 
 
+def _window_scaling(win) -> float:
+    """CustomTkinter window scaling factor (DPI scaling x user scaling); 1.0 if unknown."""
+    for getter in (lambda: win._get_window_scaling(), lambda: ctk.ScalingTracker.get_window_scaling(win)):
+        try:
+            val = float(getter())
+            if val > 0:
+                return val
+        except Exception:
+            continue
+    return 1.0
+
+
+def fit_window_to_screen(win, width: int, height: int, min_width: int = 360, min_height: int = 260,
+                         anchor=None, margin: int = 60) -> tuple[int, int]:
+    """Size and center a window so it fits on the screen at any DPI scaling, and keep it resizable.
+
+    width/height are CustomTkinter logical units (CTk multiplies them by the window scaling); the
+    screen size is reported in physical pixels, so it is converted before clamping. Dialog content
+    lives in a scrollable body, so a clamped window never hides fields or buttons."""
+    scale = _window_scaling(win)
+    try:
+        phys_w, phys_h = int(win.winfo_screenwidth()), int(win.winfo_screenheight())
+    except Exception:
+        phys_w, phys_h = int(width * scale), int(height * scale)
+    avail_w = max(240, int(phys_w / scale) - margin)
+    avail_h = max(200, int(phys_h / scale) - margin - 40)  # taskbar + title bar
+    w = max(1, min(int(width), avail_w))
+    h = max(1, min(int(height), avail_h))
+    x = y = None
+    try:
+        if anchor is not None and anchor.winfo_ismapped():
+            x = anchor.winfo_rootx() + (anchor.winfo_width() - int(w * scale)) // 2
+            y = anchor.winfo_rooty() + (anchor.winfo_height() - int(h * scale)) // 2
+    except Exception:
+        x = y = None
+    if x is None or y is None:
+        x = (phys_w - int(w * scale)) // 2
+        y = (phys_h - int(h * scale)) // 2
+    x = max(0, min(int(x), max(0, phys_w - int(w * scale))))
+    y = max(0, min(int(y), max(0, phys_h - int(h * scale) - 40)))
+    try:
+        win.geometry(f"{w}x{h}+{x}+{y}")
+    except Exception:
+        win.geometry(f"{w}x{h}")
+    try:
+        win.minsize(min(int(min_width), w), min(int(min_height), h))
+        win.resizable(True, True)
+    except Exception:
+        pass
+    return w, h
+
+
+def make_scroll_body(win, **pack_kwargs):
+    """Vertical scrollable body for a dialog (scrollbar + mouse wheel)."""
+    body = ctk.CTkScrollableFrame(win, fg_color="transparent", corner_radius=0)
+    body.pack(fill="both", expand=True, **pack_kwargs)
+    return body
+
+
+# Fixed chat tab targets for tab control: target -> (provider key, browser attribute, label, tab key)
+_TAB_TARGET_SPECS: dict[str, tuple[str, str, str, str]] = {
+    "chatgpt_web": ("chatgpt", "chatgpt_browser", "ChatGPT", "🤖 ChatGPT Web"),
+    "claude_web": ("claude", "claude_browser", "Claude", "🟠 Claude Web"),
+    "gemini_web": ("gemini", "gemini_browser", "Gemini", "✨ Gemini Web"),
+    "mammouth_web": ("mammouth", "mammouth_browser", "Mammouth AI", "💬 Mammouth AI Web"),
+}
+
+STARTUP_TAB_VALUES = ("agent_hub", "default_chat", "dashboard")
+STARTUP_TAB_LABELS = {"agent_hub": "Agent Hub", "default_chat": "Default Chat Tab", "dashboard": "Dashboard"}
+
+
+class CockpitTabHost:
+    """Connects the chat tab control core (modules.tab_control) to the cockpit's embedded browsers.
+
+    Called from MCP worker threads; every widget/WebView2 access is marshalled onto the Tk thread."""
+
+    UI_TIMEOUT_S = 10.0
+
+    def __init__(self, app):
+        self.app = app
+
+    def _ui(self, fn, timeout: float | None = None):
+        if threading.current_thread() is threading.main_thread():
+            return fn()
+        box: dict[str, Any] = {}
+        done = threading.Event()
+
+        def _run():
+            try:
+                box["value"] = fn()
+            except Exception as ex:
+                box["error"] = ex
+            finally:
+                done.set()
+
+        self.app.after(0, _run)
+        if not done.wait(self.UI_TIMEOUT_S if timeout is None else timeout):
+            raise TimeoutError("UI thread did not respond")
+        if "error" in box:
+            raise box["error"]
+        return box.get("value")
+
+    def _hub_cfg(self) -> dict[str, Any]:
+        return (self.app.__dict__.get("config_data") or {}).get("agent_hub") or {}
+
+    def _frame(self, target: str, create: bool = False):
+        spec = _TAB_TARGET_SPECS.get(target)
+        if spec is not None:
+            if not self.app._is_provider_tab_enabled(spec[0]):
+                return None
+            return self.app.__dict__.get(spec[1])
+        base, agent_id = parse_agent_target(target)
+        if base != "agent_web" or not agent_id or not self.app._is_provider_tab_enabled("agent_hub"):
+            return None
+        agent = get_agent(self._hub_cfg(), agent_id)
+        if agent is None or not agent.get("enabled", True):
+            return None
+        return self.app._get_agent_hub_browser(agent_id, create=create)
+
+    def describe_tabs(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if self.app._is_provider_tab_enabled("agent_hub") and "agent_hub_frame" in self.app.__dict__:
+            current = self.app._get_agent_hub_current_agent()
+            browsers = self.app.__dict__.get("agent_hub_browsers") or {}
+            for agent in agent_hub_enabled_agents(self._hub_cfg()):
+                frame = browsers.get(agent["id"])
+                out.append({
+                    "target": f"agent_web:{agent['id']}",
+                    "provider": f"Agent Hub: {agent['name']}",
+                    "enabled": True,
+                    "opened": bool(getattr(frame, "is_embedded", False)),
+                    "active_agent": bool(current and current["id"] == agent["id"]),
+                })
+        for target, (p_key, attr, label, _tab) in _TAB_TARGET_SPECS.items():
+            if not self.app._is_provider_tab_enabled(p_key) or attr not in self.app.__dict__:
+                continue
+            frame = self.app.__dict__.get(attr)
+            out.append({"target": target, "provider": label, "enabled": True,
+                        "opened": bool(getattr(frame, "is_embedded", False))})
+        return out
+
+    def resolve_target(self, target: str) -> tuple[str | None, str]:
+        spec = _TAB_TARGET_SPECS.get(target)
+        if spec is not None:
+            p_key, attr, label, _tab = spec
+            if not self.app._is_provider_tab_enabled(p_key):
+                return None, f"The {label} tab is turned off in Settings."
+            if attr not in self.app.__dict__:
+                return None, f"The {label} tab is not available."
+            return target, ""
+        base, agent_id = parse_agent_target(target)
+        if base != "agent_web":
+            return None, f"Unknown target '{target}'."
+        if not self.app._is_provider_tab_enabled("agent_hub"):
+            return None, "The Agent Hub is turned off in Settings."
+        if not agent_id:
+            current = self.app._get_agent_hub_current_agent()
+            if current is None:
+                return None, "No Agent Hub agent is configured."
+            return f"agent_web:{current['id']}", ""
+        agent = get_agent(self._hub_cfg(), agent_id)
+        if agent is None:
+            return None, f"Agent Hub agent '{agent_id}' is not configured."
+        if not agent.get("enabled", True):
+            return None, f"Agent Hub agent '{agent_id}' is disabled."
+        return f"agent_web:{agent_id}", ""
+
+    def _switch_to(self, target: str):
+        restore = getattr(self.app, "_restore_window_for_task", None)
+        if callable(restore):
+            restore()
+        spec = _TAB_TARGET_SPECS.get(target)
+        if spec is not None:
+            self.app._switch_to_chat_tab(spec[3])
+            return
+        _, agent_id = parse_agent_target(target)
+        self.app._switch_to_agent_hub_tab(agent_id)
+
+    def prepare_tab(self, target: str, switch_tab: bool, timeout: float) -> tuple[bool, str]:
+        def _run():
+            frame = self._frame(target, create=True)
+            if frame is None:
+                return False, "The tab is not available."
+            self.app._wire_tab_bridge(frame, target)
+            if switch_tab or not getattr(frame, "is_embedded", False):
+                self._switch_to(target)
+            if not getattr(frame, "is_embedded", False):
+                frame.ensure_initialized()
+            if not getattr(frame, "is_embedded", False):
+                return False, "The embedded browser (WebView2) could not be initialized."
+            return True, ""
+        try:
+            return self._ui(_run, timeout)
+        except Exception as ex:
+            return False, f"Could not open the tab ({type(ex).__name__})."
+
+    def bridge_command(self, target: str, command: dict[str, Any]) -> bool:
+        def _run():
+            frame = self._frame(target)
+            return bool(frame is not None and frame.tab_bridge_command(command))
+        try:
+            return bool(self._ui(_run))
+        except Exception:
+            return False
+
+    def insert_text(self, target: str, text: str, timeout: float) -> bool:
+        def _run():
+            frame = self._frame(target)
+            return frame.cdp_insert_text(text) if frame is not None else None
+        try:
+            task = self._ui(_run)
+        except Exception:
+            return False
+        if task is None:
+            return False
+        try:
+            # The DevTools call completes on the UI thread's message loop; wait for it here (worker thread).
+            if not task.Wait(int(max(0.5, float(timeout)) * 1000)):
+                return False
+            return not bool(getattr(task, "IsFaulted", False))
+        except Exception:
+            return False
+
+    def current_url(self, target: str) -> str:
+        def _run():
+            frame = self._frame(target)
+            return frame.current_source() if frame is not None else ""
+        try:
+            return str(self._ui(_run) or "")
+        except Exception:
+            return ""
+
+
 class HostDialog(ctk.CTkToplevel):
     """Modern modal dialog for adding or editing an SSH host."""
     def __init__(self, parent, host_data: dict[str, Any] | None = None, alias: str = ""):
         super().__init__(parent)
         self.title("Edit SSH Host" if alias else "Add New SSH Host")
-        self.geometry("560x610")
-        self.resizable(False, False)
+        fit_window_to_screen(self, 560, 610, min_width=420, min_height=300, anchor=parent)
         self.transient(parent)
         self.grab_set()
 
         self.result = None
         self.original_alias = alias
+        self.body = make_scroll_body(self)
 
         # Header
-        header_card = ctk.CTkFrame(self, fg_color=THEME_BG, border_width=1, border_color=THEME_CARD_BORDER, corner_radius=8)
+        header_card = ctk.CTkFrame(self.body, fg_color=THEME_BG, border_width=1, border_color=THEME_CARD_BORDER, corner_radius=8)
         header_card.pack(fill="x", padx=20, pady=(15, 10))
 
         title_label = ctk.CTkLabel(header_card, text="🔑 Configure SSH Host Alias", font=ctk.CTkFont(size=18, weight="bold"), text_color=THEME_TEXT_PRIMARY)
@@ -438,7 +688,7 @@ class HostDialog(ctk.CTkToplevel):
         )
         lbl_sec.pack(anchor="w", padx=15, pady=(0, 10))
 
-        form_frame = ctk.CTkFrame(self, fg_color=THEME_CARD_BG, border_width=1, border_color=THEME_CARD_BORDER, corner_radius=8)
+        form_frame = ctk.CTkFrame(self.body, fg_color=THEME_CARD_BG, border_width=1, border_color=THEME_CARD_BORDER, corner_radius=8)
         form_frame.pack(padx=20, pady=5, fill="both", expand=True)
 
         # Alias
@@ -511,7 +761,7 @@ class HostDialog(ctk.CTkToplevel):
             self.entry_desc.insert(0, host_data.get("description", ""))
 
         # Button row
-        btn_frame = ctk.CTkFrame(self, fg_color="transparent")
+        btn_frame = ctk.CTkFrame(self.body, fg_color="transparent")
         btn_frame.pack(padx=20, pady=(15, 20), fill="x")
 
         btn_cancel = ctk.CTkButton(
@@ -588,16 +838,16 @@ class MemoryDialog(ctk.CTkToplevel):
     def __init__(self, parent, memory_data: dict[str, Any] | None = None, key: str = ""):
         super().__init__(parent)
         self.title("Edit Memory" if key else "Add New Memory")
-        self.geometry("600x560")
-        self.resizable(False, False)
+        fit_window_to_screen(self, 600, 560, min_width=420, min_height=300, anchor=parent)
         self.transient(parent)
         self.grab_set()
 
         self.result = None
         self.original_key = key
+        self.body = make_scroll_body(self)
 
         # Header card
-        header_card = ctk.CTkFrame(self, fg_color=THEME_BG, border_width=1, border_color=THEME_CARD_BORDER, corner_radius=8)
+        header_card = ctk.CTkFrame(self.body, fg_color=THEME_BG, border_width=1, border_color=THEME_CARD_BORDER, corner_radius=8)
         header_card.pack(fill="x", padx=20, pady=(15, 10))
 
         title_label = ctk.CTkLabel(
@@ -616,7 +866,7 @@ class MemoryDialog(ctk.CTkToplevel):
         )
         lbl_desc.pack(anchor="w", padx=15, pady=(0, 10))
 
-        form_frame = ctk.CTkFrame(self, fg_color=THEME_CARD_BG, border_width=1, border_color=THEME_CARD_BORDER, corner_radius=8)
+        form_frame = ctk.CTkFrame(self.body, fg_color=THEME_CARD_BG, border_width=1, border_color=THEME_CARD_BORDER, corner_radius=8)
         form_frame.pack(padx=20, pady=5, fill="both", expand=True)
 
         # Key
@@ -645,7 +895,7 @@ class MemoryDialog(ctk.CTkToplevel):
         form_frame.grid_rowconfigure(2, weight=1)
 
         # Button row
-        btn_frame = ctk.CTkFrame(self, fg_color="transparent")
+        btn_frame = ctk.CTkFrame(self.body, fg_color="transparent")
         btn_frame.pack(padx=20, pady=(12, 16), fill="x")
 
         btn_cancel = ctk.CTkButton(
@@ -1091,20 +1341,13 @@ class MammouthControlCenter(ctk.CTk):
         super().__init__()
         self.withdraw()  # Hide main window during splash screen loading
         self.title(f"Defrostr ❄️🔥 ({APP_VERSION})")
-        self.geometry("1160x840")
-        self.minsize(1060, 740)
         self.configure(fg_color=THEME_BG)
 
-        # Center main window
+        # Size and center the main window within the screen (small screens / high DPI scaling)
         try:
-            screen_w = self.winfo_screenwidth()
-            screen_h = self.winfo_screenheight()
-            win_w, win_h = 1140, 840
-            x = max(0, (screen_w - win_w) // 2)
-            y = max(0, (screen_h - win_h) // 2)
-            self.geometry(f"{win_w}x{win_h}+{x}+{y}")
+            fit_window_to_screen(self, 1160, 840, min_width=1060, min_height=740, margin=40)
         except Exception:
-            pass
+            self.geometry("1160x840")
 
         # Set window and taskbar icon across frozen, dev, and PyInstaller _internal directories
         icon_ico = None
@@ -1195,6 +1438,8 @@ class MammouthControlCenter(ctk.CTk):
                 self.active_chat_tab_key = "🟠 Claude Web"
             elif default_chat == "gemini":
                 self.active_chat_tab_key = "✨ Gemini Web"
+            elif default_chat == "agent_hub":
+                self.active_chat_tab_key = AGENT_HUB_TAB_KEY
             else:
                 self.active_chat_tab_key = "🤖 ChatGPT Web"
             self.task_countdown_labels: dict[int, ctk.CTkLabel] = {}
@@ -1212,6 +1457,7 @@ class MammouthControlCenter(ctk.CTk):
                 self.splash.set_progress(0.75, "Building desktop cockpit user interface...")
 
             self._build_ui()
+            self._init_tab_control()
             self._update_workspace_button_labels()
             self._update_screen_target_button_label()
             self._start_stats_timer()
@@ -1245,8 +1491,8 @@ class MammouthControlCenter(ctk.CTk):
                         self.after(2500, self._check_updates_async)
                     if self.config_data.get("server", {}).get("start_in_web_tab", False) or self.config_data.get("embedded_browser", {}).get("zen_mode", False):
                         self.after(400, lambda: self.toggle_zen_mode(True))
-                    elif self.config_data.get("embedded_browser", {}).get("auto_open_on_server_start", True):
-                        self.after(550, self._switch_to_active_chat_tab)
+                    else:
+                        self._schedule_startup_tab(550)
 
                 self.after(350, finish_loading)
             else:
@@ -1257,8 +1503,8 @@ class MammouthControlCenter(ctk.CTk):
                     self.after(2500, self._check_updates_async)
                 if self.config_data.get("server", {}).get("start_in_web_tab", False) or self.config_data.get("embedded_browser", {}).get("zen_mode", False):
                     self.after(400, lambda: self.toggle_zen_mode(True))
-                elif self.config_data.get("embedded_browser", {}).get("auto_open_on_server_start", True):
-                    self.after(550, self._switch_to_active_chat_tab)
+                else:
+                    self._schedule_startup_tab(550)
 
             # Safety fallback: unmask/close splash if still open after timeout
             def _splash_safety_timeout():
@@ -1472,6 +1718,19 @@ class MammouthControlCenter(ctk.CTk):
         )
         self.btn_open_gemini.pack(side="left", padx=(0, 5))
 
+        self.btn_open_agent_hub = ctk.CTkButton(
+            right_box,
+            text="🧭 Agents",
+            width=94,
+            height=32,
+            fg_color=("#0F766E", "#14B8A6"),
+            hover_color=("#115E59", "#0F766E"),
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._switch_to_agent_hub_tab
+        )
+        self.btn_open_agent_hub.pack(side="left", padx=(0, 5))
+
         self.btn_open_mammouth = ctk.CTkButton(
             right_box,
             text="💬 Mammouth AI",
@@ -1566,6 +1825,8 @@ class MammouthControlCenter(ctk.CTk):
         self.tab_hosts = self.tabview.add("🔑 SSH Fleet & PuTTY Manager")
         self.tab_security = self.tabview.add("🛡️ Security")
         self.tab_settings = self.tabview.add("⚙️ Settings")
+        # The Agent Hub is the first web tab, before every provider tab
+        self.tab_agent_hub = self.tabview.add(AGENT_HUB_TAB_KEY)
         self.tab_chatgpt = self.tabview.add("🤖 ChatGPT Web")
         self.tab_claude = self.tabview.add("🟠 Claude Web")
         self.tab_gemini = self.tabview.add("✨ Gemini Web")
@@ -1587,6 +1848,7 @@ class MammouthControlCenter(ctk.CTk):
         self._setup_hosts_tab()
         self._setup_security_tab()
         self._setup_settings_tab()
+        self._setup_agent_hub_tab()
         self._setup_chatgpt_tab()
         self._setup_claude_tab()
         self._setup_gemini_tab()
@@ -1628,16 +1890,25 @@ class MammouthControlCenter(ctk.CTk):
             ("🔑 SSH Fleet & PuTTY Manager", "🔑 SSH & PuTTY Fleet"),
             ("🛡️ Security", "🛡️ Security"),
             ("⚙️ Settings", "⚙️ Settings"),
+            (AGENT_HUB_TAB_KEY, "🧭 Agent Hub"),
             ("🤖 ChatGPT Web", "🤖 ChatGPT WebApp"),
             ("🟠 Claude Web", "🟠 Claude WebApp"),
             ("✨ Gemini Web", "✨ Gemini WebApp"),
             ("💬 Mammouth AI Web", "💬 Mammouth WebApp"),
         ]
 
+        # Scrollable nav list: stays usable on small windows and at high DPI scaling.
+        # Packed after the bottom box (below) so the bottom box always keeps its space.
+        self.sidebar_nav = ctk.CTkScrollableFrame(
+            self.sidebar,
+            fg_color="transparent",
+            corner_radius=0,
+            scrollbar_button_color=THEME_SUB_BG,
+        )
 
         for tab_key, label in nav_items:
             btn = ctk.CTkButton(
-                self.sidebar,
+                self.sidebar_nav,
                 text=f"  {label}",
                 anchor="w",
                 height=35,
@@ -1773,6 +2044,8 @@ class MammouthControlCenter(ctk.CTk):
         self.btn_quick_ws_choose.pack(side="right")
         self.btn_quick_ws_choose.bind("<Button-3>", self._show_workspace_context_menu)
 
+        self.sidebar_nav.pack(side="top", fill="both", expand=True, padx=0, pady=(0, 4))
+
     def toggle_sidebar(self):
         """Toggles sidebar visibility for a full-bleed seamless workspace."""
         if getattr(self, "sidebar_visible", True):
@@ -1899,9 +2172,674 @@ class MammouthControlCenter(ctk.CTk):
         self.tab_mammouth.configure(fg_color=THEME_BG)
         self.mammouth_browser.pack(fill="both", expand=True, padx=0, pady=0)
 
+    # ---------------------------------------------------------
+    # AGENT HUB (generic self-hosted agent web UIs)
+    # One tab, a dropdown of configured agents, and one lazily created WebView2 per agent
+    # (each with its own isolated user_data_dir profile).
+    # ---------------------------------------------------------
+    def _agent_hub_config(self) -> dict[str, Any]:
+        """Sanitized copy of the agent_hub config section."""
+        return normalize_agent_hub((self.__dict__.get("config_data") or {}).get("agent_hub"))
+
+    def _get_agent_hub_current_agent(self) -> dict[str, Any] | None:
+        hub = self._agent_hub_config()
+        cur_id = self.__dict__.get("agent_hub_current_id") or ""
+        if cur_id:
+            agent = get_agent(hub, cur_id)
+            if agent is not None and agent.get("enabled", True):
+                return agent
+        return get_active_agent(hub)
+
+    def _agent_hub_label_map(self) -> dict[str, str]:
+        """Dropdown label -> agent id for enabled agents (names disambiguated by id when duplicated)."""
+        agents = agent_hub_enabled_agents(self._agent_hub_config())
+        names = [a["name"] for a in agents]
+        out: dict[str, str] = {}
+        for a in agents:
+            label = a["name"] if names.count(a["name"]) == 1 else f"{a['name']} [{a['id']}]"
+            out[label] = a["id"]
+        return out
+
+    def _agent_hub_target_options(self) -> dict[str, str]:
+        """Scheduler target labels for the Agent Hub (active agent + each enabled agent)."""
+        if not self._is_provider_tab_enabled("agent_hub"):
+            return {}
+        label_map = self._agent_hub_label_map()
+        if not label_map:
+            return {}
+        opts = {"🧭 Agent Hub Chat": "agent_web"}
+        for label, aid in label_map.items():
+            opts[f"🧭 Agent: {label}"] = f"agent_web:{aid}"
+        return opts
+
+    def _setup_agent_hub_tab(self):
+        self.agent_hub_browsers: dict[str, MammouthBrowserFrame] = {}
+        self.agent_hub_current_id = ""
+        self._agent_hub_sign_in_running = False
+        self.tab_agent_hub.configure(fg_color=THEME_BG)
+
+        self.agent_hub_frame = ctk.CTkFrame(self.tab_agent_hub, fg_color=THEME_BG, corner_radius=0)
+        self.agent_hub_frame.pack(fill="both", expand=True, padx=0, pady=0)
+
+        bar = ctk.CTkFrame(self.agent_hub_frame, fg_color=THEME_HEADER_BG, corner_radius=0, border_width=1, border_color=THEME_CARD_BORDER)
+        bar.pack(fill="x", padx=0, pady=0)
+        ctk.CTkLabel(
+            bar,
+            text="🧭 Agent Hub",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            text_color=THEME_TEXT_PRIMARY
+        ).pack(side="left", padx=(12, 8), pady=6)
+
+        self.var_agent_hub_agent = ctk.StringVar(value="")
+        self.opt_agent_hub_agent = ctk.CTkOptionMenu(
+            bar,
+            variable=self.var_agent_hub_agent,
+            values=["(no agents configured)"],
+            width=230,
+            height=28,
+            fg_color=THEME_BTN_SEC_BG,
+            button_color=THEME_BTN_SEC_HOVER,
+            button_hover_color=("#CBD5E1", "#42434B"),
+            text_color=THEME_TEXT_PRIMARY,
+            dropdown_fg_color=THEME_CARD_BG,
+            dropdown_text_color=THEME_TEXT_PRIMARY,
+            dropdown_hover_color=THEME_BTN_SEC_BG,
+            command=self._on_agent_hub_agent_selected
+        )
+        self.opt_agent_hub_agent.pack(side="left", padx=4, pady=6)
+
+        btn_style = dict(
+            height=28,
+            fg_color=THEME_BTN_SEC_BG,
+            hover_color=THEME_BTN_SEC_HOVER,
+            text_color=THEME_TEXT_PRIMARY,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            border_width=1,
+            border_color=THEME_BTN_SEC_BORDER,
+        )
+        self.btn_agent_hub_reload = ctk.CTkButton(bar, text="🔄 Reload", width=90, command=self._agent_hub_reload, **btn_style)
+        self.btn_agent_hub_reload.pack(side="left", padx=4, pady=6)
+        self.btn_agent_hub_sign_in = ctk.CTkButton(bar, text="🔑 Sign in", width=96, command=self._agent_hub_sign_in, **btn_style)
+        self.btn_agent_hub_sign_in.pack(side="left", padx=4, pady=6)
+        self.btn_agent_hub_manage = ctk.CTkButton(
+            bar, text="⚙️ Manage Agents", width=140,
+            command=lambda: self._select_nav_tab("⚙️ Settings"), **btn_style
+        )
+        self.btn_agent_hub_manage.pack(side="right", padx=8, pady=6)
+
+        self.agent_hub_hint_bar = ctk.CTkFrame(self.agent_hub_frame, corner_radius=0, fg_color=("#F0FDFA", "#13302C"))
+        self.lbl_agent_hub_hint = ctk.CTkLabel(
+            self.agent_hub_hint_bar,
+            text="",
+            font=ctk.CTkFont(size=11),
+            text_color=("#115E59", "#99F6E4"),
+            anchor="w",
+            justify="left",
+            wraplength=1040,
+        )
+        self.lbl_agent_hub_hint.pack(side="left", fill="x", expand=True, padx=10, pady=5)
+        ctk.CTkButton(
+            self.agent_hub_hint_bar,
+            text="✕",
+            width=22,
+            height=20,
+            corner_radius=4,
+            fg_color="transparent",
+            hover_color=("#CCFBF1", "#1E3A36"),
+            text_color=("#115E59", "#99F6E4"),
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=lambda: self.agent_hub_hint_bar.pack_forget()
+        ).pack(side="right", padx=6, pady=4)
+
+        self.agent_hub_container = ctk.CTkFrame(self.agent_hub_frame, fg_color=THEME_BG, corner_radius=0)
+        self.agent_hub_container.pack(fill="both", expand=True, padx=0, pady=0)
+
+        self.agent_hub_empty = ctk.CTkFrame(self.agent_hub_container, fg_color="transparent")
+        ctk.CTkLabel(self.agent_hub_empty, text="🧭", font=ctk.CTkFont(size=44)).pack(pady=(0, 8))
+        ctk.CTkLabel(
+            self.agent_hub_empty,
+            text="No agents configured yet",
+            font=ctk.CTkFont(size=16, weight="bold"),
+            text_color=THEME_TEXT_PRIMARY
+        ).pack()
+        ctk.CTkLabel(
+            self.agent_hub_empty,
+            text=(
+                "Embed any self-hosted agent web UI (e.g. Hermes Agent, OpenClaw, LM Studio, Bionic GPT).\n"
+                "Add one under ⚙️ Settings → 🧭 Agent Hub. Each agent gets its own isolated browser profile."
+            ),
+            font=ctk.CTkFont(size=12),
+            text_color=THEME_TEXT_MUTED,
+            justify="center"
+        ).pack(pady=(4, 12))
+        ctk.CTkButton(
+            self.agent_hub_empty,
+            text="⚙️ Open Settings",
+            fg_color=THEME_ACCENT,
+            hover_color=THEME_ACCENT_HOVER,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(weight="bold"),
+            command=lambda: self._select_nav_tab("⚙️ Settings")
+        ).pack()
+
+        self._refresh_agent_hub_selector()
+
+    def _set_agent_hub_hint(self, text: str):
+        """Show (or hide, for empty text) the Agent Hub hint bar. Never pass credentials or sign-in links."""
+        bar = self.__dict__.get("agent_hub_hint_bar")
+        lbl = self.__dict__.get("lbl_agent_hub_hint")
+        if bar is None or lbl is None:
+            return
+        try:
+            if text:
+                lbl.configure(text=text)
+                container = self.__dict__.get("agent_hub_container")
+                if container is not None:
+                    bar.pack(fill="x", padx=0, pady=0, before=container)
+                else:
+                    bar.pack(fill="x", padx=0, pady=0)
+            else:
+                lbl.configure(text="")
+                bar.pack_forget()
+        except Exception:
+            pass
+
+    def _agent_hub_default_hint(self, agent: dict[str, Any]) -> str:
+        parts = []
+        _, _, warnings = validate_agent_url(agent.get("url", ""))
+        parts.extend(f"⚠️ {w}" for w in warnings)
+        if agent.get("sign_in_command"):
+            parts.append(f"💡 If {agent['name']} asks you to sign in, click 🔑 Sign in to open a one-use link from its local sign-in command.")
+        return "  ".join(parts)
+
+    def _refresh_agent_hub_selector(self):
+        """Sync the Agent Hub dropdown, cached browser frames and empty state with the config."""
+        if "opt_agent_hub_agent" not in self.__dict__:
+            return
+        hub = self._agent_hub_config()
+        label_map = self._agent_hub_label_map()
+        browsers = self.__dict__.get("agent_hub_browsers") or {}
+        known_ids = {a["id"] for a in hub["agents"] if a.get("enabled", True)}
+
+        # Drop frames of removed/disabled agents; keep live ones in sync with edited URLs/selectors
+        for aid in list(browsers.keys()):
+            agent = get_agent(hub, aid)
+            if aid not in known_ids or agent is None:
+                self._destroy_agent_hub_browser(aid)
+                continue
+            br = browsers[aid]
+            if os.path.normcase(resolve_profile_dir(agent, BASE_DIR)) != os.path.normcase(str(getattr(br, "profile_dir", ""))):
+                self._destroy_agent_hub_browser(aid)
+                continue
+            br.start_url = agent["url"]
+            br.composer_selector = agent.get("composer_selector", "")
+            br.send_selector = agent.get("send_selector", "")
+            br.response_selector = agent.get("response_selector", "")
+
+        if not label_map:
+            self.agent_hub_current_id = ""
+            try:
+                self.opt_agent_hub_agent.configure(values=["(no agents configured)"])
+                self.opt_agent_hub_agent.set("(no agents configured)")
+                self.btn_agent_hub_reload.configure(state="disabled")
+                self.btn_agent_hub_sign_in.configure(state="disabled")
+                self.agent_hub_empty.place(relx=0.5, rely=0.45, anchor="center")
+            except Exception:
+                pass
+            self._set_agent_hub_hint("")
+            return
+
+        try:
+            self.agent_hub_empty.place_forget()
+            self.btn_agent_hub_reload.configure(state="normal")
+            self.opt_agent_hub_agent.configure(values=list(label_map.keys()))
+        except Exception:
+            pass
+        current = self._get_agent_hub_current_agent()
+        if current is not None:
+            self._show_agent_hub_agent(current["id"], persist=False)
+
+    def _destroy_agent_hub_browser(self, agent_id: str):
+        browsers = self.__dict__.get("agent_hub_browsers") or {}
+        br = browsers.pop(agent_id, None)
+        if br is None:
+            return
+        try:
+            br.set_tab_visible(False)
+        except Exception:
+            pass
+        try:
+            br.destroy()
+        except Exception:
+            pass
+
+    def _get_agent_hub_browser(self, agent_id: str | None = None, create: bool = False):
+        """Browser frame of an agent (default: current agent); created lazily when create=True."""
+        browsers = self.__dict__.get("agent_hub_browsers")
+        if browsers is None:
+            return None
+        if not agent_id:
+            current = self._get_agent_hub_current_agent()
+            if current is None:
+                return None
+            agent_id = current["id"]
+        if agent_id in browsers:
+            return browsers[agent_id]
+        if not create:
+            return None
+        agent = get_agent(self._agent_hub_config(), agent_id)
+        container = self.__dict__.get("agent_hub_container")
+        if agent is None or container is None:
+            return None
+        br = MammouthBrowserFrame(
+            container,
+            get_mcp_url_cb=self._calculate_active_endpoint_url,
+            start_url=agent["url"],
+            profile_dir=resolve_profile_dir(agent, BASE_DIR),
+            screenshot_cb=self._take_and_copy_screenshot,
+            zen_toggle_cb=self.toggle_zen_mode,
+            brand_name=f"{agent['name']} (Agent Hub)",
+            log_cb=self._log,
+            composer_selector=agent.get("composer_selector", ""),
+            send_selector=agent.get("send_selector", ""),
+            response_selector=agent.get("response_selector", ""),
+        )
+        browsers[agent_id] = br
+        self._wire_tab_bridge(br, f"agent_web:{agent_id}")
+        return br
+
+    def _show_agent_hub_agent(self, agent_id: str, persist: bool = True):
+        """Make an agent the visible/current one in the hub (creating its frame lazily)."""
+        hub = self._agent_hub_config()
+        agent = get_agent(hub, agent_id)
+        if agent is None or not agent.get("enabled", True):
+            return
+        self.agent_hub_current_id = agent["id"]
+        browsers = self.__dict__.get("agent_hub_browsers") or {}
+        for aid, other in browsers.items():
+            if aid != agent["id"]:
+                try:
+                    other.set_tab_visible(False)
+                    other.pack_forget()
+                except Exception:
+                    pass
+        br = self._get_agent_hub_browser(agent["id"], create=True)
+        label_map = self._agent_hub_label_map()
+        for label, aid in label_map.items():
+            if aid == agent["id"]:
+                try:
+                    self.opt_agent_hub_agent.set(label)
+                except Exception:
+                    pass
+                break
+        try:
+            self.btn_agent_hub_sign_in.configure(state="normal" if agent.get("sign_in_command") else "disabled")
+        except Exception:
+            pass
+        if br is not None:
+            try:
+                br.pack(fill="both", expand=True, padx=0, pady=0)
+            except Exception:
+                pass
+            self._update_agent_hub_visibility()
+        if not self.__dict__.get("_agent_hub_sign_in_running"):
+            self._set_agent_hub_hint(self._agent_hub_default_hint(agent))
+        if persist:
+            hub_section = (self.__dict__.get("config_data") or {}).get("agent_hub")
+            if isinstance(hub_section, dict) and hub_section.get("active") != agent["id"]:
+                hub_section["active"] = agent["id"]
+                try:
+                    save_config(self.config_data)
+                except Exception as ex:
+                    self._log(f"[AGENT HUB WARNING] Could not persist active agent: {type(ex).__name__}")
+
+    def _update_agent_hub_visibility(self, hub_visible: bool | None = None):
+        """Show/initialize only the current agent's WebView2 while the hub tab is visible."""
+        browsers = self.__dict__.get("agent_hub_browsers") or {}
+        if not browsers:
+            return
+        if hub_visible is None:
+            try:
+                hub_visible = self.tabview.get() == AGENT_HUB_TAB_KEY
+            except Exception:
+                hub_visible = False
+        cur_id = self.__dict__.get("agent_hub_current_id") or ""
+        for aid, br in browsers.items():
+            try:
+                if hub_visible and aid == cur_id:
+                    br.ensure_initialized()
+                    br.set_tab_visible(True)
+                else:
+                    br.set_tab_visible(False)
+            except Exception:
+                pass
+
+    def _on_agent_hub_agent_selected(self, label: str):
+        aid = self._agent_hub_label_map().get(label)
+        if aid:
+            self._show_agent_hub_agent(aid, persist=True)
+            self.active_chat_tab_key = AGENT_HUB_TAB_KEY
+
+    def _agent_hub_reload(self):
+        br = self._get_agent_hub_browser(create=True)
+        if br is None:
+            self._set_agent_hub_hint("No agent selected. Add one under ⚙️ Settings → 🧭 Agent Hub.")
+            return
+        if getattr(br, "is_embedded", False):
+            br.reload()
+        else:
+            br.ensure_initialized()
+
+    def _agent_hub_sign_in(self):
+        """Run the current agent's optional sign-in command in the background and open its one-use link."""
+        agent = self._get_agent_hub_current_agent()
+        if agent is None:
+            self._set_agent_hub_hint("No agent selected. Add one under ⚙️ Settings → 🧭 Agent Hub.")
+            return
+        if not agent.get("sign_in_command"):
+            self._set_agent_hub_hint(
+                f"No sign-in command is configured for {agent['name']}. Sign in on the page itself, "
+                "or add a sign-in command under ⚙️ Settings → 🧭 Agent Hub."
+            )
+            return
+        if self.__dict__.get("_agent_hub_sign_in_running"):
+            return
+        self._agent_hub_sign_in_running = True
+        try:
+            self.btn_agent_hub_sign_in.configure(state="disabled", text="⏳ Signing in…")
+        except Exception:
+            pass
+        self._set_agent_hub_hint(f"🔑 Requesting a one-use sign-in link for {agent['name']}…")
+        self._log(f"[AGENT HUB] Running sign-in command for '{agent['id']}'.")
+        agent_id = agent["id"]
+        command = list(agent.get("sign_in_command") or [])
+        agent_url = agent["url"]
+
+        def _worker():
+            try:
+                res = run_sign_in_command(command, agent_url)
+            except Exception as ex:  # defensive: never crash the cockpit
+                res = {"ok": False, "reason": "error", "message": f"Sign-in failed ({type(ex).__name__}).", "url": None}
+            self.after(0, lambda: self._finish_agent_hub_sign_in(agent_id, res))
+
+        threading.Thread(target=_worker, daemon=True, name=f"AgentHubSignIn-{agent_id}").start()
+
+    def _finish_agent_hub_sign_in(self, agent_id: str, result: dict[str, Any]):
+        """UI-thread completion of a sign-in attempt. The link is used once and never logged or stored."""
+        self._agent_hub_sign_in_running = False
+        agent = get_agent(self._agent_hub_config(), agent_id)
+        try:
+            self.btn_agent_hub_sign_in.configure(text="🔑 Sign in", state="normal")
+        except Exception:
+            pass
+        name = agent["name"] if agent else agent_id
+        link = result.get("url") if isinstance(result, dict) else None
+        if isinstance(result, dict):
+            result["url"] = None
+        if not (isinstance(result, dict) and result.get("ok") and link):
+            reason = result.get("reason", "error") if isinstance(result, dict) else "error"
+            message = result.get("message", "Sign-in failed.") if isinstance(result, dict) else "Sign-in failed."
+            self._log(f"[AGENT HUB] Sign-in for '{agent_id}' failed ({reason}).")
+            self._set_agent_hub_hint(f"⚠️ {message}")
+            return
+        if agent is None:
+            self._log(f"[AGENT HUB] Sign-in link obtained but agent '{agent_id}' no longer exists; discarded.")
+            return
+        if self.__dict__.get("agent_hub_current_id") != agent_id:
+            self._show_agent_hub_agent(agent_id, persist=False)
+        br = self._get_agent_hub_browser(agent_id, create=True)
+        opened = bool(br is not None and hasattr(br, "navigate") and br.navigate(link))
+        link = None
+        if opened:
+            self._log(f"[AGENT HUB] Sign-in link obtained for '{agent_id}' and opened in the embedded browser.")
+            self._set_agent_hub_hint(f"✅ Sign-in link obtained for {name} and opened here. It is valid once and is never stored.")
+        else:
+            self._log(f"[AGENT HUB] Sign-in link obtained for '{agent_id}' but the embedded browser is unavailable.")
+            self._set_agent_hub_hint("⚠️ Sign-in link obtained, but the embedded browser (WebView2) is unavailable.")
+
+    # ----- Settings: Agent Hub editor -----
+    def _setup_agent_hub_settings_group(self, parent):
+        group = ctk.CTkFrame(parent, fg_color=THEME_CARD_BG, border_width=1, border_color=THEME_CARD_BORDER, corner_radius=10)
+        group.pack(fill="x", pady=6)
+        self.agent_hub_settings_group = group
+        ctk.CTkLabel(
+            group,
+            text="🧭 Agent Hub (self-hosted agent web UIs)",
+            font=ctk.CTkFont(size=15, weight="bold"),
+            text_color=THEME_TEXT_PRIMARY
+        ).pack(anchor="w", padx=15, pady=(15, 4))
+        ctk.CTkLabel(
+            group,
+            text=(
+                "Embed any self-hosted agent web UI (e.g. Hermes Agent, OpenClaw, LM Studio, Bionic GPT) in the 🧭 Agent Hub tab. "
+                "Each agent gets its own isolated browser profile. Optional sign-in command: an argument list run without a shell "
+                "(30 s timeout); its first http(s) link is opened only when its host matches the agent URL, and is never logged or stored. "
+                "Show the tab via 'Visible Provider Tabs' above."
+            ),
+            font=ctk.CTkFont(size=11),
+            text_color=THEME_TEXT_MUTED,
+            anchor="w",
+            justify="left",
+            wraplength=900
+        ).pack(anchor="w", padx=15, pady=(0, 8))
+        self.agent_hub_settings_list = ctk.CTkFrame(group, fg_color="transparent")
+        self.agent_hub_settings_list.pack(fill="x", padx=15, pady=(0, 6))
+        f_btns = ctk.CTkFrame(group, fg_color="transparent")
+        f_btns.pack(fill="x", padx=15, pady=(0, 15))
+        self.btn_agent_hub_add = ctk.CTkButton(
+            f_btns,
+            text="➕ Add Agent",
+            width=130,
+            height=30,
+            fg_color=("#0F766E", "#14B8A6"),
+            hover_color=("#115E59", "#0F766E"),
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(weight="bold"),
+            command=lambda: self._open_agent_hub_editor(None)
+        )
+        self.btn_agent_hub_add.pack(side="left")
+        self._refresh_agent_hub_settings_list()
+
+    def _refresh_agent_hub_settings_list(self):
+        lst = self.__dict__.get("agent_hub_settings_list")
+        if lst is None:
+            return
+        for child in list(lst.winfo_children()):
+            try:
+                child.destroy()
+            except Exception:
+                pass
+        hub = self._agent_hub_config()
+        if not hub["agents"]:
+            ctk.CTkLabel(
+                lst,
+                text="No agents configured.",
+                font=ctk.CTkFont(size=12),
+                text_color=THEME_TEXT_MUTED
+            ).pack(anchor="w", pady=2)
+            return
+        for agent in hub["agents"]:
+            row = ctk.CTkFrame(lst, fg_color=THEME_SUB_BG, corner_radius=6)
+            row.pack(fill="x", pady=2)
+            state = "" if agent.get("enabled", True) else "  (disabled)"
+            active = "  ★ active" if agent["id"] == hub["active"] else ""
+            extras = []
+            if agent.get("sign_in_command"):
+                extras.append("sign-in command")
+            if agent.get("composer_selector") or agent.get("send_selector"):
+                extras.append("custom selectors")
+            extra_txt = f"  ·  {', '.join(extras)}" if extras else ""
+            ctk.CTkLabel(
+                row,
+                text=f"{agent['name']}  [{agent['id']}]  —  {agent['url']}{extra_txt}{state}{active}",
+                font=ctk.CTkFont(size=12, weight="bold"),
+                text_color=THEME_TEXT_PRIMARY,
+                anchor="w"
+            ).pack(side="left", fill="x", expand=True, padx=10, pady=5)
+            ctk.CTkButton(
+                row, text="🗑 Remove", width=86, height=26,
+                fg_color=THEME_BTN_SEC_BG, hover_color=("#FEE2E2", "#4C1D1D"), text_color=THEME_TEXT_PRIMARY,
+                border_width=1, border_color=THEME_BTN_SEC_BORDER,
+                command=lambda aid=agent["id"]: self._confirm_remove_agent_hub_entry(aid)
+            ).pack(side="right", padx=(4, 8), pady=4)
+            ctk.CTkButton(
+                row, text="✏️ Edit", width=70, height=26,
+                fg_color=THEME_BTN_SEC_BG, hover_color=THEME_BTN_SEC_HOVER, text_color=THEME_TEXT_PRIMARY,
+                border_width=1, border_color=THEME_BTN_SEC_BORDER,
+                command=lambda aid=agent["id"]: self._open_agent_hub_editor(aid)
+            ).pack(side="right", padx=4, pady=4)
+
+    def _save_agent_hub_entry(self, entry: dict[str, Any], original_id: str | None = None) -> tuple[bool, str, list[str]]:
+        """Validate + persist one agent entry. Returns (ok, error, warnings)."""
+        raw_hub = (self.__dict__.get("config_data") or {}).get("agent_hub")
+        raw_hub = raw_hub if isinstance(raw_hub, dict) else {}
+        had_agents = bool(normalize_agent_hub(raw_hub)["agents"])
+        new_hub, err, warnings = upsert_agent(raw_hub, entry, original_id=original_id)
+        if new_hub is None:
+            return False, err, []
+        if not had_agents and not new_hub.get("enabled"):
+            # First agent: show the hub tab right away
+            new_hub["enabled"] = True
+            if "var_show_agent_hub_tab" in self.__dict__:
+                try:
+                    self.var_show_agent_hub_tab.set(True)
+                except Exception:
+                    pass
+        previous = copy.deepcopy(raw_hub) if raw_hub else None
+        self.config_data["agent_hub"] = new_hub
+        try:
+            save_config(self.config_data)
+        except Exception as ex:
+            if previous is not None:
+                self.config_data["agent_hub"] = previous
+            return False, f"Could not save configuration ({type(ex).__name__}).", []
+        orig = str(original_id or "").strip().lower()
+        new_id = str(entry.get("id") or "").strip().lower()
+        if orig and new_id and orig != new_id:
+            self._destroy_agent_hub_browser(orig)
+            if self.__dict__.get("agent_hub_current_id") == orig:
+                self.agent_hub_current_id = new_id
+        self._refresh_agent_hub_settings_list()
+        self._refresh_agent_hub_selector()
+        self._apply_provider_tab_visibility()
+        self._log(f"[AGENT HUB] Saved agent '{new_id or orig}'.")
+        return True, "", warnings
+
+    def _remove_agent_hub_entry(self, agent_id: str) -> bool:
+        raw_hub = (self.__dict__.get("config_data") or {}).get("agent_hub")
+        if not isinstance(raw_hub, dict):
+            return False
+        new_hub = remove_agent(raw_hub, agent_id)
+        previous = copy.deepcopy(raw_hub)
+        self.config_data["agent_hub"] = new_hub
+        try:
+            save_config(self.config_data)
+        except Exception as ex:
+            self.config_data["agent_hub"] = previous
+            self._log(f"[AGENT HUB WARNING] Could not save configuration: {type(ex).__name__}")
+            return False
+        self._destroy_agent_hub_browser(agent_id)
+        if self.__dict__.get("agent_hub_current_id") == agent_id:
+            self.agent_hub_current_id = ""
+        self._refresh_agent_hub_settings_list()
+        self._refresh_agent_hub_selector()
+        self._apply_provider_tab_visibility()
+        self._log(f"[AGENT HUB] Removed agent '{agent_id}' (its browser profile folder was kept on disk).")
+        return True
+
+    def _confirm_remove_agent_hub_entry(self, agent_id: str):
+        if messagebox.askyesno(
+            "Remove Agent",
+            f"Remove agent '{agent_id}' from the Agent Hub?\n\nIts browser profile folder (logins, cookies) stays on disk.",
+            parent=self,
+        ):
+            self._remove_agent_hub_entry(agent_id)
+
+    def _open_agent_hub_editor(self, agent_id: str | None = None):
+        """Modal dialog to add or edit an Agent Hub entry."""
+        existing = get_agent(self._agent_hub_config(), agent_id) if agent_id else None
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("Edit Agent" if existing else "Add Agent")
+        fit_window_to_screen(dlg, 640, 640, min_width=420, min_height=300, anchor=self)
+        try:
+            dlg.transient(self)
+            dlg.grab_set()
+        except Exception:
+            pass
+        self.agent_hub_editor_dialog = dlg
+        content = ctk.CTkScrollableFrame(dlg, fg_color="transparent", corner_radius=0)
+        content.pack(fill="both", expand=True, padx=12, pady=10)
+        dlg.body = content
+        ctk.CTkLabel(
+            content,
+            text="🧭 Agent Hub Entry",
+            font=ctk.CTkFont(size=17, weight="bold"),
+            text_color=THEME_TEXT_PRIMARY
+        ).pack(anchor="w", pady=(0, 10))
+
+        def _row(label: str, placeholder: str, value: str = "") -> ctk.CTkEntry:
+            ctk.CTkLabel(content, text=label, font=ctk.CTkFont(size=11, weight="bold")).pack(anchor="w")
+            ent = ctk.CTkEntry(content, placeholder_text=placeholder, width=600)
+            if value:
+                ent.insert(0, value)
+            ent.pack(fill="x", pady=(2, 8))
+            return ent
+
+        ent_name = _row("Display name:", "e.g. My Agent", existing["name"] if existing else "")
+        ent_id = _row("ID (a-z, 0-9, -, _; used for the profile folder and 'agent_web:<id>'):", "auto from name", existing["id"] if existing else "")
+        ent_url = _row("Web UI URL (http/https):", "e.g. http://127.0.0.1:8080/", existing["url"] if existing else "")
+        ent_cmd = _row(
+            "Sign-in command (optional; run without a shell; first link with the same host is opened):",
+            "e.g. mytool login --print-link",
+            format_sign_in_command(existing.get("sign_in_command")) if existing else "",
+        )
+        ent_composer = _row("Composer CSS selector (optional):", "e.g. textarea#prompt", existing.get("composer_selector", "") if existing else "")
+        ent_send = _row("Send button CSS selector (optional):", "e.g. button[type=submit]", existing.get("send_selector", "") if existing else "")
+        ent_response = _row("Answer message CSS selector (optional, used to read answers back):", "e.g. div.assistant-message", existing.get("response_selector", "") if existing else "")
+        var_enabled = ctk.BooleanVar(value=bool(existing.get("enabled", True)) if existing else True)
+        ctk.CTkCheckBox(content, text="Enabled", variable=var_enabled).pack(anchor="w", pady=(2, 10))
+
+        def _submit():
+            name = ent_name.get().strip()
+            new_id = ent_id.get().strip().lower() or slugify_agent_id(name)
+            entry = {
+                "id": new_id,
+                "name": name or new_id,
+                "url": ent_url.get().strip(),
+                "enabled": bool(var_enabled.get()),
+                "sign_in_command": ent_cmd.get().strip(),
+                "composer_selector": ent_composer.get().strip(),
+                "send_selector": ent_send.get().strip(),
+                "response_selector": ent_response.get().strip(),
+            }
+            if existing and existing["id"] == new_id:
+                entry["user_data_dir"] = existing.get("user_data_dir", "")
+            ok, err, warnings = self._save_agent_hub_entry(entry, original_id=existing["id"] if existing else None)
+            if not ok:
+                messagebox.showerror("Agent Hub", err, parent=dlg)
+                return
+            try:
+                dlg.grab_release()
+            except Exception:
+                pass
+            dlg.destroy()
+            if warnings:
+                messagebox.showwarning("Agent Hub", "Saved with warnings:\n\n" + "\n".join(warnings), parent=self)
+
+        btns = ctk.CTkFrame(content, fg_color="transparent")
+        btns.pack(fill="x")
+        ctk.CTkButton(btns, text="💾 Save", width=120, command=_submit,
+                      fg_color=("#0F766E", "#14B8A6"), hover_color=("#115E59", "#0F766E"), text_color="#FFFFFF",
+                      font=ctk.CTkFont(weight="bold")).pack(side="right")
+        ctk.CTkButton(btns, text="Cancel", width=100, command=dlg.destroy,
+                      fg_color=THEME_BTN_SEC_BG, hover_color=THEME_BTN_SEC_HOVER, text_color=THEME_TEXT_PRIMARY,
+                      border_width=1, border_color=THEME_BTN_SEC_BORDER).pack(side="right", padx=8)
+        return dlg
+
     def _provider_specs(self) -> list[tuple[str, str, str, str, str, str]]:
         """Canonical provider tab definitions: (key, tab_key, opt_label, browser_attr, top_btn_attr, dash_btn_attr)."""
         return [
+            ("agent_hub", AGENT_HUB_TAB_KEY, "Agent Hub", "agent_hub_frame", "btn_open_agent_hub", "btn_open_agent_hub_dash"),
             ("chatgpt", "🤖 ChatGPT Web", "ChatGPT Web", "chatgpt_browser", "btn_open_chatgpt", "btn_open_chatgpt_dash"),
             ("claude", "🟠 Claude Web", "Claude Web", "claude_browser", "btn_open_claude", "btn_open_claude_dash"),
             ("gemini", "✨ Gemini Web", "Gemini Web", "gemini_browser", "btn_open_gemini", "btn_open_gemini_dash"),
@@ -1918,6 +2856,8 @@ class MammouthControlCenter(ctk.CTk):
             return bool(cfg.get("gemini_browser", {}).get("enabled", True))
         if provider_key == "mammouth":
             return bool(cfg.get("embedded_browser", {}).get("mammouth_enabled", True))
+        if provider_key == "agent_hub":
+            return bool((cfg.get("agent_hub") or {}).get("enabled", False))
         return True
 
     def _apply_provider_tab_visibility(self):
@@ -2035,17 +2975,26 @@ class MammouthControlCenter(ctk.CTk):
     def _get_active_chat_tab_key(self) -> str:
         key = self.__dict__.get("active_chat_tab_key")
         tab_browser_map = {
+            AGENT_HUB_TAB_KEY: ("agent_hub", "agent_hub_frame"),
             "🤖 ChatGPT Web": ("chatgpt", "chatgpt_browser"),
             "🟠 Claude Web": ("claude", "claude_browser"),
             "✨ Gemini Web": ("gemini", "gemini_browser"),
             "💬 Mammouth AI Web": ("mammouth", "mammouth_browser"),
         }
+
+        def _usable(p_key: str, attr_name: str) -> bool:
+            if attr_name not in self.__dict__ or not self._is_provider_tab_enabled(p_key):
+                return False
+            if p_key == "agent_hub":
+                return self._get_agent_hub_current_agent() is not None
+            return True
+
         if key in tab_browser_map:
             p_key, attr_name = tab_browser_map[key]
-            if attr_name in self.__dict__ and self._is_provider_tab_enabled(p_key):
+            if _usable(p_key, attr_name):
                 return key
         for tab_k, (p_key, attr_name) in tab_browser_map.items():
-            if attr_name in self.__dict__ and self._is_provider_tab_enabled(p_key):
+            if _usable(p_key, attr_name):
                 return tab_k
         for tab_k, (_, attr_name) in tab_browser_map.items():
             if attr_name in self.__dict__:
@@ -2060,6 +3009,8 @@ class MammouthControlCenter(ctk.CTk):
             return self.__dict__.get("claude_browser")
         if tab_key == "✨ Gemini Web" and "gemini_browser" in self.__dict__:
             return self.__dict__.get("gemini_browser")
+        if tab_key == AGENT_HUB_TAB_KEY and "agent_hub_frame" in self.__dict__:
+            return self._get_agent_hub_browser(create=True)
         return self.__dict__.get("mammouth_browser")
 
     def toggle_zen_mode(self, enable: bool | None = None):
@@ -2106,7 +3057,8 @@ class MammouthControlCenter(ctk.CTk):
                     text_color=THEME_TEXT_PRIMARY,
                     border_color=THEME_BTN_SEC_BORDER
                 )
-            for br in (self.__dict__.get("chatgpt_browser"), self.__dict__.get("claude_browser"), self.__dict__.get("gemini_browser"), self.__dict__.get("mammouth_browser")):
+            hub_browsers = list((self.__dict__.get("agent_hub_browsers") or {}).values())
+            for br in (self.__dict__.get("chatgpt_browser"), self.__dict__.get("claude_browser"), self.__dict__.get("gemini_browser"), self.__dict__.get("mammouth_browser"), *hub_browsers):
                 if br and hasattr(br, "set_zen_state"):
                     br.set_zen_state(False)
             self._log("[ZEN MODE] Deactivated Zen Mode (Standard Cockpit layout restored).")
@@ -2631,6 +3583,76 @@ class MammouthControlCenter(ctk.CTk):
     def _switch_to_mammouth_tab(self):
         self._switch_to_chat_tab("💬 Mammouth AI Web")
 
+    def _switch_to_agent_hub_tab(self, agent_id: str | None = None):
+        if agent_id and agent_id != self.__dict__.get("agent_hub_current_id"):
+            self._show_agent_hub_agent(agent_id, persist=False)
+        self._switch_to_chat_tab(AGENT_HUB_TAB_KEY)
+
+    # ---------------------------------------------------------
+    # STARTUP TAB (embedded_browser.startup_tab)
+    # ---------------------------------------------------------
+    def _startup_tab_setting(self) -> str:
+        val = str((self.__dict__.get("config_data") or {}).get("embedded_browser", {}).get("startup_tab", "agent_hub")).strip().lower()
+        return val if val in STARTUP_TAB_VALUES else "agent_hub"
+
+    def _resolve_startup_tab_key(self) -> str | None:
+        """Tab to select on launch, or None for the classic behaviour (active chat tab if auto-open is on)."""
+        setting = self._startup_tab_setting()
+        if setting == "dashboard":
+            return "📊 Dashboard & Live Console"
+        if (
+            setting == "agent_hub"
+            and "agent_hub_frame" in self.__dict__
+            and self._is_provider_tab_enabled("agent_hub")
+            and self._get_agent_hub_current_agent() is not None
+        ):
+            return AGENT_HUB_TAB_KEY
+        return None
+
+    def _schedule_startup_tab(self, delay_ms: int = 550):
+        """Select the startup tab shortly after launch; the first server auto-open will not override it."""
+        key = self._resolve_startup_tab_key()
+        if key is not None:
+            self._startup_view_lock_until = time.time() + 20.0
+        self.after(delay_ms, lambda k=key: self._open_startup_tab(k))
+
+    def _open_startup_tab(self, key: str | None = None):
+        if key == AGENT_HUB_TAB_KEY:
+            self._switch_to_agent_hub_tab()
+        elif key is not None:
+            self._select_nav_tab(key)
+        elif self.config_data.get("embedded_browser", {}).get("auto_open_on_server_start", True):
+            self._switch_to_active_chat_tab()
+
+    # ---------------------------------------------------------
+    # CHAT TAB CONTROL (MCP tools tabs_list / tab_send / tab_read / ...)
+    # ---------------------------------------------------------
+    def _tab_control_enabled(self) -> bool:
+        mods = (self.__dict__.get("config_data") or {}).get("modules") or {}
+        return bool((mods.get("tab_control") or {}).get("enabled", False))
+
+    def _wire_tab_bridge(self, frame, target: str):
+        """Enable (or disable) the page bridge of one chat tab according to the tab_control module switch."""
+        if frame is None or not hasattr(frame, "set_tab_bridge"):
+            return
+        hub = get_tab_control_hub()
+        try:
+            frame.set_tab_bridge(self._tab_control_enabled(), lambda ev, t=target: hub.on_bridge_event(t, ev))
+        except Exception:
+            pass
+
+    def _refresh_tab_bridges(self):
+        for target, (_p, attr, _l, _t) in _TAB_TARGET_SPECS.items():
+            self._wire_tab_bridge(self.__dict__.get(attr), target)
+        for agent_id, frame in (self.__dict__.get("agent_hub_browsers") or {}).items():
+            self._wire_tab_bridge(frame, f"agent_web:{agent_id}")
+
+    def _init_tab_control(self):
+        """Attach this window as tab-control host (the MCP tools fail closed without it)."""
+        self._tab_host = CockpitTabHost(self)
+        get_tab_control_hub().attach_host(self._tab_host)
+        self._refresh_tab_bridges()
+
     def _switch_to_active_chat_tab(self):
         active_key = self._get_active_chat_tab_key()
         if active_key == "🤖 ChatGPT Web" and "chatgpt_browser" in self.__dict__:
@@ -2639,6 +3661,8 @@ class MammouthControlCenter(ctk.CTk):
             self._switch_to_claude_tab()
         elif active_key == "✨ Gemini Web" and "gemini_browser" in self.__dict__:
             self._switch_to_gemini_tab()
+        elif active_key == AGENT_HUB_TAB_KEY and "agent_hub_frame" in self.__dict__:
+            self._switch_to_agent_hub_tab()
         else:
             self._switch_to_mammouth_tab()
 
@@ -2649,8 +3673,9 @@ class MammouthControlCenter(ctk.CTk):
             self._refresh_task_cards()
         elif current == "🧠 Memory Vault" and hasattr(self, "_refresh_memory_list"):
             self._refresh_memory_list()
-        if current in ("🤖 ChatGPT Web", "🟠 Claude Web", "✨ Gemini Web", "💬 Mammouth AI Web"):
+        if current in ("🤖 ChatGPT Web", "🟠 Claude Web", "✨ Gemini Web", "💬 Mammouth AI Web", AGENT_HUB_TAB_KEY):
             self.active_chat_tab_key = current
+        self._update_agent_hub_visibility(current == AGENT_HUB_TAB_KEY)
         for tab_name, attr_name in (
             ("🤖 ChatGPT Web", "chatgpt_browser"),
             ("🟠 Claude Web", "claude_browser"),
@@ -2732,27 +3757,27 @@ class MammouthControlCenter(ctk.CTk):
         is_frozen = getattr(sys, "frozen", False)
         dlg = ctk.CTkToplevel(self)
         dlg.title("Update Available")
-        dlg.geometry("520x510")
-        dlg.resizable(False, False)
+        fit_window_to_screen(dlg, 520, 510, min_width=400, min_height=280, anchor=self)
         dlg.configure(fg_color=THEME_BG)
         dlg.transient(self)
         dlg.grab_set()
+        upd_body = make_scroll_body(dlg)
 
-        ctk.CTkLabel(dlg, text="🎉 New Update Available!", font=ctk.CTkFont(size=18, weight="bold"), text_color=THEME_TEXT_PRIMARY).pack(pady=(20, 4))
-        ctk.CTkLabel(dlg, text=f"Version {ver} (approx. {size_mb} MB) • Currently installed: {APP_VERSION}", font=ctk.CTkFont(size=12), text_color=("#64748B", "#94A3B8")).pack(pady=(0, 10))
+        ctk.CTkLabel(upd_body, text="🎉 New Update Available!", font=ctk.CTkFont(size=18, weight="bold"), text_color=THEME_TEXT_PRIMARY).pack(pady=(20, 4))
+        ctk.CTkLabel(upd_body, text=f"Version {ver} (approx. {size_mb} MB) • Currently installed: {APP_VERSION}", font=ctk.CTkFont(size=12), text_color=("#64748B", "#94A3B8")).pack(pady=(0, 10))
 
-        tb = ctk.CTkTextbox(dlg, width=470, height=200, corner_radius=8, font=ctk.CTkFont(size=11), fg_color=THEME_INPUT_BG, border_width=1, border_color=THEME_CARD_BORDER, text_color=THEME_TEXT_PRIMARY)
+        tb = ctk.CTkTextbox(upd_body, width=470, height=200, corner_radius=8, font=ctk.CTkFont(size=11), fg_color=THEME_INPUT_BG, border_width=1, border_color=THEME_CARD_BORDER, text_color=THEME_TEXT_PRIMARY)
         tb.pack(padx=20, pady=5)
         tb.insert("1.0", notes)
         tb.configure(state="disabled")
 
-        lbl_progress = ctk.CTkLabel(dlg, text="", font=ctk.CTkFont(size=11), text_color=("#64748B", "#94A3B8"))
+        lbl_progress = ctk.CTkLabel(upd_body, text="", font=ctk.CTkFont(size=11), text_color=("#64748B", "#94A3B8"))
         lbl_progress.pack(pady=(5, 0))
 
-        progress_bar = ctk.CTkProgressBar(dlg, width=470, progress_color="#10B981", fg_color=("#E2E8F0", "#1E293B"))
+        progress_bar = ctk.CTkProgressBar(upd_body, width=470, progress_color="#10B981", fg_color=("#E2E8F0", "#1E293B"))
         progress_bar.set(0)
 
-        btn_box = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_box = ctk.CTkFrame(upd_body, fg_color="transparent")
         btn_box.pack(fill="x", padx=20, pady=15)
 
         def start_download():
@@ -2794,7 +3819,7 @@ class MammouthControlCenter(ctk.CTk):
         btn_cancel.pack(side="left")
 
         if not is_frozen:
-            lbl_dev = ctk.CTkLabel(dlg, text="ℹ️ Dev Mode: Running from source code. In-app update disabled to preserve git workspace.\nUse 'git pull' or download release binary from GitHub.", font=ctk.CTkFont(size=11), text_color=("#D97706", "#FBBF24"), wraplength=470, justify="center")
+            lbl_dev = ctk.CTkLabel(upd_body, text="ℹ️ Dev Mode: Running from source code. In-app update disabled to preserve git workspace.\nUse 'git pull' or download release binary from GitHub.", font=ctk.CTkFont(size=11), text_color=("#D97706", "#FBBF24"), wraplength=470, justify="center")
             lbl_dev.pack(pady=(2, 6))
 
         btn_install = ctk.CTkButton(
@@ -3248,6 +4273,19 @@ class MammouthControlCenter(ctk.CTk):
             command=self._switch_to_gemini_tab
         )
         self.btn_open_gemini_dash.pack(side="left", padx=(0, 6))
+
+        self.btn_open_agent_hub_dash = ctk.CTkButton(
+            actions_bar,
+            text="🧭 Agent Hub",
+            width=110,
+            height=30,
+            fg_color=("#0F766E", "#14B8A6"),
+            hover_color=("#115E59", "#0F766E"),
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(weight="bold"),
+            command=self._switch_to_agent_hub_tab
+        )
+        self.btn_open_agent_hub_dash.pack(side="left", padx=(0, 6))
 
         self.btn_open_mammouth_dash = ctk.CTkButton(
             actions_bar,
@@ -3921,6 +4959,7 @@ class MammouthControlCenter(ctk.CTk):
             self.scheduler_engine.register_handler("chatgpt_web", self._on_trigger_chatgpt_web_task)
             self.scheduler_engine.register_handler("claude_web", self._on_trigger_claude_web_task)
             self.scheduler_engine.register_handler("gemini_web", self._on_trigger_gemini_web_task)
+            self.scheduler_engine.register_handler("agent_web", self._on_trigger_agent_web_task)
             self.scheduler_engine.register_handler("mammouth_code", self._on_trigger_mammouth_code_task)
             self.scheduler_engine.register_handler("powershell", self._on_trigger_powershell_task)
             self.scheduler_engine.register_handler("notification", self._on_trigger_notification_task)
@@ -3967,7 +5006,7 @@ class MammouthControlCenter(ctk.CTk):
         except Exception:
             pass
 
-    def _dispatch_web_chat_task(self, task: dict[str, Any], browser_attr: str, switch_fn, label: str) -> str:
+    def _dispatch_web_chat_task(self, task: dict[str, Any], browser_attr: "str | Callable[[], Any]", switch_fn, label: str) -> str:
         """Shared UI-thread dispatcher for embedded AI web chat targets."""
         prompt = task.get("prompt", "")
         name = task.get("name", "Task")
@@ -3982,7 +5021,10 @@ class MammouthControlCenter(ctk.CTk):
                 self._restore_window_for_task()
                 if switch_tab:
                     switch_fn()
-                browser = self.__dict__.get(browser_attr) or getattr(self, browser_attr, None)
+                if callable(browser_attr):
+                    browser = browser_attr()
+                else:
+                    browser = self.__dict__.get(browser_attr) or getattr(self, browser_attr, None)
                 if browser and hasattr(browser, "send_chat_prompt"):
                     ok = browser.send_chat_prompt(prompt, auto_submit=auto_submit, delay_ms=450 if switch_tab else 50)
                     if not ok:
@@ -4010,6 +5052,30 @@ class MammouthControlCenter(ctk.CTk):
     def _on_trigger_gemini_web_task(self, task: dict[str, Any]) -> str:
         """Trigger handler: Injects prompt into the embedded Gemini Web chat."""
         return self._dispatch_web_chat_task(task, "gemini_browser", self._switch_to_gemini_tab, "Gemini Web")
+
+    def _on_trigger_agent_web_task(self, task: dict[str, Any]) -> str:
+        """Trigger handler: Injects prompt into an Agent Hub agent ('agent_web' = active agent, 'agent_web:<id>' = pinned)."""
+        _, agent_id = parse_agent_target(task.get("target", "agent_web"))
+        hub_cfg = (self.__dict__.get("config_data") or {}).get("agent_hub") or {}
+        name = task.get("name", "Task")
+        if not bool(hub_cfg.get("enabled", False)):
+            self._log(f"[TASK WARNING] Agent Hub is disabled; '{name}' was not dispatched.")
+            return "Error: Agent Hub is disabled in Settings."
+        agent = get_agent(hub_cfg, agent_id) if agent_id else self._get_agent_hub_current_agent()
+        if agent is None:
+            msg = f"Agent Hub agent '{agent_id}' is not configured." if agent_id else "No Agent Hub agent is configured."
+            self._log(f"[TASK WARNING] {msg} '{name}' was not dispatched.")
+            return f"Error: {msg}"
+        if not agent.get("enabled", True):
+            self._log(f"[TASK WARNING] Agent Hub agent '{agent['id']}' is disabled; '{name}' was not dispatched.")
+            return f"Error: Agent Hub agent '{agent['id']}' is disabled."
+        aid = agent["id"]
+        return self._dispatch_web_chat_task(
+            task,
+            lambda: self._get_agent_hub_browser(aid, create=True),
+            lambda: self._switch_to_agent_hub_tab(aid),
+            f"Agent Hub ({agent['name']})",
+        )
 
     def _on_trigger_mammouth_code_task(self, task: dict[str, Any]) -> str:
         """Trigger handler: Runs Mammouth Code CLI headlessly."""
@@ -4329,12 +5395,16 @@ class MammouthControlCenter(ctk.CTk):
                 "chatgpt_web": ("🤖 ChatGPT Web", ("#ECFDF5", "#122B24"), ("#059669", "#10B981")),
                 "claude_web": ("🟠 Claude Web", ("#FFF7ED", "#2D1E18"), ("#C2410C", "#E07A5F")),
                 "gemini_web": ("✨ Gemini Web", ("#EFF6FF", "#162033"), ("#1D4ED8", "#60A5FA")),
+                "agent_web": ("🧭 Agent Hub", ("#F0FDFA", "#13302C"), ("#0F766E", "#2DD4BF")),
                 "mammouth_web": ("💬 Mammouth AI Web", ("#F2EBE1", "#2F241D"), ("#754533", "#C8A37C")),
                 "mammouth_code": ("💻 Mammouth Code", ("#EDE3D4", "#3D2B1F"), ("#9F6C45", "#B88557")),
                 "powershell": ("⚡ PowerShell", ("#EFF6FF", "#1E293B"), ("#2563EB", "#60A5FA")),
                 "notification": ("🔔 Notification", ("#FFFBEB", "#382D1D"), ("#D97706", "#FBBF24"))
             }
-            tgt_text, tgt_bg, tgt_fg = target_labels.get(target, ("⚙️ Target", ("#F1F5F9", "#1E2028"), ("#64748B", "#94A3B8")))
+            tgt_base, tgt_agent = parse_agent_target(target)
+            tgt_text, tgt_bg, tgt_fg = target_labels.get(tgt_base, ("⚙️ Target", ("#F1F5F9", "#1E2028"), ("#64748B", "#94A3B8")))
+            if tgt_agent:
+                tgt_text = f"{tgt_text}: {tgt_agent}"
 
             t_badge = ctk.CTkFrame(left_box, fg_color=tgt_bg, border_width=1, border_color=THEME_CARD_BORDER, corner_radius=5)
             t_badge.pack(side="left", padx=8)
@@ -4596,6 +5666,7 @@ class MammouthControlCenter(ctk.CTk):
             "🟠 Claude Web": "claude_web",
             "✨ Gemini Web": "gemini_web",
             "💬 Mammouth AI Web": "mammouth_web",
+            AGENT_HUB_TAB_KEY: "agent_web",
         }.get(active_tab, "mammouth_web")
         task = scheduler_create_task(
             name="⚽ Live Match Report: Football",
@@ -4617,23 +5688,14 @@ class MammouthControlCenter(ctk.CTk):
     def _show_new_task_dialog(self, preset_id: str | None = None):
         """Modal dialog to configure and launch a new scheduled automated task."""
         dlg = ctk.CTkToplevel(self)
+        self.new_task_dialog = dlg
         dlg.title("Create New Automated Task")
-        dlg.geometry("640x580")
-        dlg.resizable(False, False)
+        fit_window_to_screen(dlg, 640, 580, min_width=420, min_height=300, anchor=self)
         dlg.grab_set()
 
-        # Center dialog
-        try:
-            dlg.update_idletasks()
-            w, h = 640, 580
-            x = max(0, self.winfo_x() + (self.winfo_width() - w) // 2)
-            y = max(0, self.winfo_y() + (self.winfo_height() - h) // 2)
-            dlg.geometry(f"{w}x{h}+{x}+{y}")
-        except Exception:
-            pass
-
-        content = ctk.CTkFrame(dlg, fg_color="transparent")
-        content.pack(fill="both", expand=True, padx=20, pady=16)
+        content = ctk.CTkScrollableFrame(dlg, fg_color="transparent", corner_radius=0)
+        content.pack(fill="both", expand=True, padx=12, pady=10)
+        dlg.body = content
 
         ctk.CTkLabel(
             content,
@@ -4673,6 +5735,7 @@ class MammouthControlCenter(ctk.CTk):
                         "chatgpt_web": "🤖 ChatGPT Web Chat",
                         "claude_web": "🟠 Claude Web Chat",
                         "gemini_web": "✨ Gemini Web Chat",
+                        "agent_web": "🧭 Agent Hub Chat",
                         "mammouth_web": "💬 Mammouth AI Web Chat",
                         "mammouth_code": "💻 Mammouth Code CLI",
                         "powershell": "⚡ PowerShell",
@@ -4682,6 +5745,7 @@ class MammouthControlCenter(ctk.CTk):
                         "🤖 ChatGPT Web": "🤖 ChatGPT Web Chat",
                         "🟠 Claude Web": "🟠 Claude Web Chat",
                         "✨ Gemini Web": "✨ Gemini Web Chat",
+                        AGENT_HUB_TAB_KEY: "🧭 Agent Hub Chat",
                     }.get(self._get_active_chat_tab_key(), "💬 Mammouth AI Web Chat")
                     raw_tgt = p.get("target", "mammouth_web")
                     menu_target.set(default_web_label if raw_tgt == "mammouth_web" else tgt_labels_rev.get(raw_tgt, default_web_label))
@@ -4733,11 +5797,15 @@ class MammouthControlCenter(ctk.CTk):
             "⚡ PowerShell",
             "🔔 Notification"
         ]
+        agent_target_map = self._agent_hub_target_options()
+        if agent_target_map:
+            target_options[0:0] = list(agent_target_map.keys())  # Agent Hub first, like the tabs
         menu_target = ctk.CTkOptionMenu(col3, values=target_options)
         menu_target.set({
             "🤖 ChatGPT Web": "🤖 ChatGPT Web Chat",
             "🟠 Claude Web": "🟠 Claude Web Chat",
             "✨ Gemini Web": "✨ Gemini Web Chat",
+            AGENT_HUB_TAB_KEY: "🧭 Agent Hub Chat" if agent_target_map else "💬 Mammouth AI Web Chat",
         }.get(self._get_active_chat_tab_key(), "💬 Mammouth AI Web Chat"))
         menu_target.pack(fill="x", pady=(2, 0))
 
@@ -4797,6 +5865,7 @@ class MammouthControlCenter(ctk.CTk):
                 "⚡ PowerShell": "powershell",
                 "🔔 Notification": "notification"
             }
+            tgt_map.update(agent_target_map)
             target_str = tgt_map.get(menu_target.get(), "chatgpt_web")
 
             res = scheduler_create_task(
@@ -4852,6 +5921,7 @@ class MammouthControlCenter(ctk.CTk):
                 "shell_processes": 3, "putty_ssh": 3, "system_monitor": 3, "web_tools": 1,
                 "screen_capture": 2, "mammouth_code": 1, "claude_code": 1, "desktop_input": 3,
                 "google_drive": 4, "browser_agent": 5, "workspace_memory": 1, "smart_clipboard": 1,
+                "tab_control": 6,
             }
             total_tools = 3 + sum(mod_counts.values())
 
@@ -6223,7 +7293,8 @@ class MammouthControlCenter(ctk.CTk):
             "google_drive": "☁️",
             "browser_agent": "🌐",
             "workspace_memory": "💾",
-            "smart_clipboard": "📑"
+            "smart_clipboard": "📑",
+            "tab_control": "🗂️"
         }
 
         try:
@@ -6235,6 +7306,7 @@ class MammouthControlCenter(ctk.CTk):
                 "shell_processes": 3, "putty_ssh": 3, "system_monitor": 3, "web_tools": 1,
                 "screen_capture": 2, "mammouth_code": 1, "claude_code": 1, "desktop_input": 3,
                 "google_drive": 4, "browser_agent": 5, "workspace_memory": 1, "smart_clipboard": 1,
+                "tab_control": 6,
             }
 
         def _fmt_cnt(mod_key: str, suffix: str = "") -> str:
@@ -6259,6 +7331,7 @@ class MammouthControlCenter(ctk.CTk):
             "browser_agent": _fmt_cnt("browser_agent", "Playwright"),
             "workspace_memory": _fmt_cnt("workspace_memory", "Local RAG"),
             "smart_clipboard": _fmt_cnt("smart_clipboard", "AI Bridge"),
+            "tab_control": _fmt_cnt("tab_control", "Opt-in"),
         }
 
         for key, mod in modules.items():
@@ -6675,9 +7748,9 @@ class MammouthControlCenter(ctk.CTk):
                 color = "#10B981"
                 subtext = f"Fits Mammouth AI Chat (~{est:,} / 7,719 limit)"
             else:
-                badge_text = f"⚠️ ~{est:,} tokens (42 max tools)"
+                badge_text = f"⚠️ ~{est:,} tokens (48 max tools)"
                 color = "#F59E0B"
-                subtext = "~7,380 default / ~8,530 all 16 modules (7,719 Chat limit)"
+                subtext = "~7,380 default / ~9,160 all 17 modules (7,719 Chat limit)"
         elif prof_id == "custom":
             badge_text = "⚙️ Custom Selection"
             color = "#10B981"
@@ -6720,6 +7793,7 @@ class MammouthControlCenter(ctk.CTk):
 
         save_config(self.config_data)
         self._log("Updated module configuration in config.json.")
+        self._refresh_tab_bridges()
         if hasattr(self, "lbl_stat_tools"):
             self.lbl_stat_tools.configure(text=f"⚡ {self._count_active_tools()}")
         if self.is_server_running:
@@ -7584,11 +8658,13 @@ class MammouthControlCenter(ctk.CTk):
         self.var_show_claude_tab = ctk.BooleanVar(value=bool(self.config_data.get("claude_browser", {}).get("enabled", True)))
         self.var_show_gemini_tab = ctk.BooleanVar(value=bool(self.config_data.get("gemini_browser", {}).get("enabled", True)))
         self.var_show_mammouth_tab = ctk.BooleanVar(value=bool(self.config_data.get("embedded_browser", {}).get("mammouth_enabled", True)))
+        self.var_show_agent_hub_tab = ctk.BooleanVar(value=bool((self.config_data.get("agent_hub") or {}).get("enabled", False)))
         for p_label, p_var, p_color in (
             ("🤖 ChatGPT", self.var_show_chatgpt_tab, "#10B981"),
             ("🟠 Claude", self.var_show_claude_tab, "#E07A5F"),
             ("✨ Gemini", self.var_show_gemini_tab, "#3B82F6"),
             ("💬 Mammouth AI", self.var_show_mammouth_tab, "#B88557"),
+            ("🧭 Agent Hub", self.var_show_agent_hub_tab, "#14B8A6"),
         ):
             ctk.CTkSwitch(
                 f_br_vis,
@@ -7631,7 +8707,7 @@ class MammouthControlCenter(ctk.CTk):
         def_chat_val = str(self.config_data.get("embedded_browser", {}).get("default_chat_tab", "chatgpt")).strip().lower()
         self.opt_default_chat_tab = ctk.CTkOptionMenu(
             f_br_def,
-            values=["ChatGPT Web", "Claude Web", "Gemini Web", "Mammouth AI Web"],
+            values=["Agent Hub", "ChatGPT Web", "Claude Web", "Gemini Web", "Mammouth AI Web"],
             width=190,
             fg_color=THEME_BTN_SEC_BG,
             button_color=THEME_BTN_SEC_HOVER,
@@ -7641,9 +8717,33 @@ class MammouthControlCenter(ctk.CTk):
             dropdown_text_color=THEME_TEXT_PRIMARY,
             dropdown_hover_color=THEME_BTN_SEC_BG
         )
-        default_opt_label = {"mammouth": "Mammouth AI Web", "claude": "Claude Web", "gemini": "Gemini Web"}.get(def_chat_val, "ChatGPT Web")
+        default_opt_label = {"mammouth": "Mammouth AI Web", "claude": "Claude Web", "gemini": "Gemini Web", "agent_hub": "Agent Hub"}.get(def_chat_val, "ChatGPT Web")
         self.opt_default_chat_tab.set(default_opt_label)
         self.opt_default_chat_tab.pack(side="left", padx=(0, 8))
+
+        f_br_start = ctk.CTkFrame(browser_group, fg_color="transparent")
+        f_br_start.pack(fill="x", padx=15, pady=5, after=f_br_def)
+        ctk.CTkLabel(f_br_start, text="Start on:", width=160, anchor="w", font=ctk.CTkFont(weight="bold"), text_color=THEME_TEXT_PRIMARY).pack(side="left")
+        self.opt_startup_tab = ctk.CTkOptionMenu(
+            f_br_start,
+            values=[STARTUP_TAB_LABELS[v] for v in STARTUP_TAB_VALUES],
+            width=190,
+            fg_color=THEME_BTN_SEC_BG,
+            button_color=THEME_BTN_SEC_HOVER,
+            button_hover_color=("#CBD5E1", "#42434B"),
+            text_color=THEME_TEXT_PRIMARY,
+            dropdown_fg_color=THEME_CARD_BG,
+            dropdown_text_color=THEME_TEXT_PRIMARY,
+            dropdown_hover_color=THEME_BTN_SEC_BG
+        )
+        self.opt_startup_tab.set(STARTUP_TAB_LABELS[self._startup_tab_setting()])
+        self.opt_startup_tab.pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(
+            f_br_start,
+            text="Agent Hub falls back to the default chat tab when the hub is off or has no agent.",
+            font=ctk.CTkFont(size=11),
+            text_color=THEME_TEXT_MUTED
+        ).pack(side="left")
 
         ctk.CTkButton(
             f_br_def,
@@ -7754,6 +8854,9 @@ class MammouthControlCenter(ctk.CTk):
         start_page_val = self.config_data.get("embedded_browser", {}).get("start_page", "https://mammouth.ai")
         self.entry_browser_start_url.insert(0, start_page_val)
         self.entry_browser_start_url.pack(side="left", padx=(0, 8))
+
+        # 8a. Agent Hub (self-hosted agent web UIs)
+        self._setup_agent_hub_settings_group(scroll)
 
         # 8b. Global Keyboard Shortcuts & Copilot Hotkeys
         hk_group = ctk.CTkFrame(scroll, fg_color=THEME_CARD_BG, border_width=1, border_color=THEME_CARD_BORDER, corner_radius=10)
@@ -8040,6 +9143,12 @@ class MammouthControlCenter(ctk.CTk):
             self.config_data.setdefault("gemini_browser", {})["enabled"] = self.var_show_gemini_tab.get()
         if hasattr(self, "var_show_mammouth_tab"):
             self.config_data.setdefault("embedded_browser", {})["mammouth_enabled"] = self.var_show_mammouth_tab.get()
+        if hasattr(self, "var_show_agent_hub_tab"):
+            hub_section = self.config_data.get("agent_hub")
+            if not isinstance(hub_section, dict):
+                hub_section = {"enabled": False, "active": "", "agents": []}
+                self.config_data["agent_hub"] = hub_section
+            hub_section["enabled"] = bool(self.var_show_agent_hub_tab.get())
 
         if hasattr(self, "entry_gdrive_client_id"):
             gd_cid = self.entry_gdrive_client_id.get().strip()
@@ -8063,10 +9172,17 @@ class MammouthControlCenter(ctk.CTk):
             elif "Gemini" in sel_chat:
                 def_chat = "gemini"
                 self.active_chat_tab_key = "✨ Gemini Web"
+            elif "Agent Hub" in sel_chat:
+                def_chat = "agent_hub"
+                self.active_chat_tab_key = AGENT_HUB_TAB_KEY
             else:
                 def_chat = "chatgpt"
                 self.active_chat_tab_key = "🤖 ChatGPT Web"
             self.config_data.setdefault("embedded_browser", {})["default_chat_tab"] = def_chat
+        if hasattr(self, "opt_startup_tab"):
+            sel_start = self.opt_startup_tab.get()
+            start_val = next((k for k, v in STARTUP_TAB_LABELS.items() if v == sel_start), "agent_hub")
+            self.config_data.setdefault("embedded_browser", {})["startup_tab"] = start_val
         if hasattr(self, "entry_chatgpt_start_url"):
             new_cg_url = self.entry_chatgpt_start_url.get().strip() or "https://chatgpt.com"
             self.config_data.setdefault("chatgpt_browser", {})["start_page"] = new_cg_url
@@ -8281,10 +9397,13 @@ class MammouthControlCenter(ctk.CTk):
             self.btn_toggle_server.configure(text="⏹ STOP SERVER", fg_color="#EF4444", hover_color="#DC2626")
             self._refresh_all_endpoint_labels()
             self._log(f"Server is LIVE! Active Endpoint: {self._calculate_active_endpoint_url()}")
-            if self.config_data.get("embedded_browser", {}).get("auto_open_on_server_start", True):
+            if time.time() < float(self.__dict__.get("_startup_view_lock_until", 0.0) or 0.0):
+                # The configured startup tab (e.g. Agent Hub) wins over the auto-open of the first server start
+                self._startup_view_lock_until = 0.0
+            elif self.config_data.get("embedded_browser", {}).get("auto_open_on_server_start", True):
                 def_tab = str(self.config_data.get("embedded_browser", {}).get("default_chat_tab", "")).strip().lower()
-                if any(self._is_provider_tab_enabled(k) for k in ("chatgpt", "claude", "gemini", "mammouth")):
-                    if any(k in self.__dict__ for k in ("chatgpt_browser", "claude_browser", "gemini_browser")) or def_tab in ("chatgpt", "claude", "gemini"):
+                if any(self._is_provider_tab_enabled(k) for k in ("chatgpt", "claude", "gemini", "mammouth", "agent_hub")):
+                    if any(k in self.__dict__ for k in ("chatgpt_browser", "claude_browser", "gemini_browser", "agent_hub_frame")) or def_tab in ("chatgpt", "claude", "gemini", "agent_hub"):
                         self.after(500, self._switch_to_active_chat_tab)
                     else:
                         self.after(500, self._switch_to_mammouth_tab)
@@ -8777,6 +9896,12 @@ class MammouthControlCenter(ctk.CTk):
             self.cancel_scheduled_afters()
         except Exception:
             pass
+        host = self.__dict__.get("_tab_host")
+        if host is not None:
+            try:
+                get_tab_control_hub().detach_host(host)
+            except Exception:
+                pass
         try:
             unregister_global_hotkey()
         except Exception:

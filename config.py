@@ -162,6 +162,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "name": "Claude Code CLI & Cloud Sessions",
             "description": "Claude Code CLI agent & cloud sessions: .mcp.json sync, public tunnel bridge, terminal launcher, and cloud execution."
         },
+        "tab_control": {
+            "enabled": False,  # Opt-in: lets MCP clients type into and read the signed-in embedded chat tabs
+            "name": "Chat Tab Control",
+            "description": "Send prompts to the embedded web chat tabs (ChatGPT, Claude, Gemini, Mammouth, Agent Hub) and read their answers back."
+        },
     },
     "browser_agent": {
         "channel": "msedge",
@@ -189,6 +194,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "mammouth_enabled": True,
         "start_page": "https://mammouth.ai",
         "default_chat_tab": "chatgpt",
+        "startup_tab": "agent_hub",  # Tab selected on launch: "agent_hub" (falls back when the hub is off), "default_chat", "dashboard"
         "auto_open_on_server_start": True,
         "user_data_dir": "./data/browser_profile",
         "quota_sidebar_enabled": True,
@@ -210,6 +216,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "start_page": "https://gemini.google.com/devmode?hl=en",
         "language": "en-US",
         "user_data_dir": "./data/gemini_browser_profile"
+    },
+    # Agent Hub: embed any self-hosted agent web UI (one isolated WebView2 profile per agent).
+    # Entry shape: {"id", "name", "url", "enabled", "user_data_dir", "sign_in_command" (argv list,
+    # no shell), "composer_selector", "send_selector"}. Shipped with no agents and hidden.
+    "agent_hub": {
+        "enabled": False,
+        "active": "",
+        "agents": []
     }
 }
 
@@ -302,10 +316,10 @@ TOOL_PROFILES: dict[str, dict[str, Any]] = {
     "automation": {
         "id": "automation",
         "name": "Tasks & Automation",
-        "label": "⏱️ Tasks & Automation (9 Tools)",
-        "description": "Scheduled recurring triggers, Kanban board, local shell, and persistent memory (~2,120 tokens).",
+        "label": "⏱️ Tasks & Automation (15 Tools)",
+        "description": "Scheduled recurring triggers, chat tab control, Kanban board, local shell, and persistent memory (~2,660 tokens).",
         "icon": "⏱️",
-        "token_estimate": 2120,
+        "token_estimate": 2660,
         "tools": [
             "defroster_catalog",
             "defroster_execute_tool",
@@ -316,15 +330,21 @@ TOOL_PROFILES: dict[str, dict[str, Any]] = {
             "desktop_open",
             "memory_save",
             "memory_recall",
+            "tabs_list",
+            "tab_send",
+            "tab_wait_response",
+            "tab_read",
+            "broadcast",
+            "relay",
         ]
     },
     "all": {
         "id": "all",
         "name": "Full Defroster (All Enabled Modules)",
-        "label": "⚡ Full Defroster (All 42 Tools)",
-        "description": "Exposes all active streamlined tools across all enabled modules (~7,380 default / ~8,530 max tokens, down 47% from 16k+).",
+        "label": "⚡ Full Defroster (All 48 Tools)",
+        "description": "Exposes all active streamlined tools across all enabled modules (~7,380 default / ~9,160 max tokens, down 43% from 16k+).",
         "icon": "⚡",
-        "token_estimate": 8530,
+        "token_estimate": 9160,
         "tools": []
     },
     "custom": {
@@ -412,7 +432,7 @@ _config_cache: dict[str, Any] | None = None
 _config_cache_stamp: tuple | None = None
 
 # Top-level sections that are merged key-by-key from config.json over DEFAULT_CONFIG.
-_MERGED_SECTIONS = ("server", "browser_agent", "mammouth_code", "embedded_browser", "chatgpt_browser", "claude_browser", "gemini_browser")
+_MERGED_SECTIONS = ("server", "browser_agent", "mammouth_code", "embedded_browser", "chatgpt_browser", "claude_browser", "gemini_browser", "agent_hub")
 
 
 def _config_file_stamp() -> tuple | None:

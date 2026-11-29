@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.9.3] - 2026-11-29
+
+### 🗂️ Highlight: Chat Tab Control — Send a Prompt, Read the Answer
+- **Six New MCP Tools (opt-in module `tab_control`, off by default):** `tabs_list` (tabs with state `not_logged_in` / `idle` / `busy` / `error` / `unknown`, title and last activity), `tab_send` (type a prompt into a tab and submit it; `wait=true` returns the finished answer; idempotent `request_id`), `tab_wait_response`, `tab_read` (last N answers and the conversation title), `broadcast` (one prompt to several tabs, answers keyed by target) and `relay` (send tab A's last answer to tab B through a `{answer}` template). Targets are the scheduler targets: `chatgpt_web`, `claude_web`, `gemini_web`, `mammouth_web`, `agent_web`, `agent_web:<id>`.
+- **Reliable Queueing:** One prompt per tab at a time; further prompts wait in a per-tab queue (max 20). Every wait is bounded (1–1800 s); signed-out tabs, missing chat inputs, unreachable tabs and timeouts return clear error codes instead of hanging.
+- **Page Bridge:** A small script added with `AddScriptToExecuteOnDocumentCreated` reports ready / busy / sign-in-needed / started / done through `chrome.webview.postMessage`. The host accepts these messages only when scheme, host and port equal the tab's start page. Prompts are typed with the DevTools `Input.insertText` call (with a DOM fallback) and submitted with the send button. No remote debugging port and no external automation driver are used.
+- **Untrusted Answers:** Page text is size-capped (60,000 characters per answer), stripped of control and bidi-override characters, never executed or interpreted, and returned with `content_origin: "tab_output"`, `untrusted: true` and a note to treat it as data.
+- **Agent Hub Answer Selector:** Agents accept an optional *Answer message CSS selector* used to read answers back.
+- **Profiles:** The tab tools are part of the *Tasks & Automation* and *Full Defroster* profiles; *Mammouth Chat Safe* is unchanged.
+
+### 🧭 Agent Hub First
+- **Tab Order:** The Agent Hub is the first web tab (navigation rail, header and dashboard buttons, default chat tab list, new-task targets).
+- **Start on Agent Hub:** New setting **⚙️ Settings → Start on** (`embedded_browser.startup_tab`: `agent_hub` (default), `default_chat`, `dashboard`). With the hub off or without an agent, Defrostr keeps the previous behaviour.
+
+### 🖱️ Scrolling & Small Screens
+- The navigation rail scrolls, and the SSH host, memory, agent, new-task and update dialogs have a scrollable body, are resizable and are sized to fit the screen at any DPI scaling. The main window's size and minimum size are limited to the screen.
+
+### 🧪 Test Isolation
+- The test suite no longer reads the developer's `config.json`: it runs against a temporary copy of `config.example.json` with a free local port and no public tunnel, and never calls the `tailscale` binary.
+
+## [0.9.2] - 2026-11-29
+
+### 🧭 Highlight: Agent Hub — Embed Any Self-Hosted Agent Web UI
+- **New `🧭 Agent Hub` Tab:** One cockpit tab that embeds any self-hosted agent web UI (for example Hermes Agent, OpenClaw, LM Studio or Bionic GPT). Switch between configured agents with a dropdown; each agent runs in its own lazily created WebView2 with an isolated browser profile (`./data/agent_profiles/<id>`), plus `🔄 Reload` and `🔑 Sign in` buttons and a dismissible hint bar.
+- **Agent Editor in Settings:** Add, edit and remove agents (display name, URL, optional sign-in command, optional composer/send CSS selectors) under **⚙️ Settings → 🧭 Agent Hub**. URLs are validated (`http://` / `https://` only, no embedded credentials) and plain `http://` to a non-loopback host shows a warning. The tab is hidden by default and joins the existing **Visible Provider Tabs** toggles and the **Default Chat Tab** selector.
+- **Optional Loopback Sign-In Command:** An agent can define a sign-in command (an argument list executed without a shell, 30 s timeout, no console window). Defrostr opens the first http(s) link it prints only when the link's host equals the agent URL's host. The link is treated as a credential: it is never logged, stored or displayed — only "sign-in link obtained" or an error class is reported. Missing commands, timeouts and host mismatches surface as a clear hint instead of an error dialog.
+- **Prompt Dispatch:** Prompts from the Prompt Catalog and the scheduler use the agent's composer/send selectors when configured and otherwise the generic chat-input heuristics — no per-agent reverse engineering required.
+- **Scheduler Target `agent_web`:** `agent_web` sends to the hub's active agent and `agent_web:<id>` pins a configured agent (unknown ids are rejected). `task_schedule_create(target="auto")` resolves to `agent_web` when the default chat tab is the Agent Hub.
+- **Build Script:** `build.bat` accepts `DEFROSTR_KEEP_RUNNING=1` to build without stopping an already running installed instance (default behavior unchanged).
+
 ## [0.9.1] - 2026-11-28
 
 ### ✨ Highlight: Gemini Unlock Header Banner & Clear Regional Guidance

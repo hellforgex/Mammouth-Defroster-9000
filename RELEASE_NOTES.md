@@ -2,11 +2,37 @@
 
 > **Every AI. One Local Bridge. Zero Lock-In.** — Multi-AI Desktop Cockpit & FastMCP Server for **ChatGPT**, **Claude**, **Google Gemini**, and **Mammouth.ai**  
 > **Target OS:** Windows 11 / Windows 10 (x64)  
-> **Current Version:** **v0.9.1**
+> **Current Version:** **v0.9.3**
 
 ---
 
-## 🚀 What's New in v0.9.1 — `v0.9.1 - Mammouth Defroster 9000` (Defrostr)
+## 🚀 What's New in v0.9.3 — `v0.9.3 - Mammouth Defroster 9000` (Defrostr)
+
+> `v0.9.3` adds **Chat Tab Control**: MCP clients can send a prompt to an embedded chat tab, wait for the finished answer and read it back. The **🧭 Agent Hub** becomes the first web tab and the default start tab, and menus and dialogs scroll on small screens.
+
+| Area | What changed for you |
+| :--- | :--- |
+| 🗂️ **Chat tab tools** | `tabs_list`, `tab_send`, `tab_wait_response`, `tab_read`, `broadcast`, `relay` in the opt-in **Chat Tab Control** module (off by default; enable it under **🛠️ Tools** and use the *Tasks & Automation* or *Full* profile). One prompt per tab at a time, idempotent `request_id`, bounded waits and clear errors for signed-out tabs. |
+| 🛡️ **Untrusted answers** | Answers are size-capped, cleaned of control characters and marked as tab output. The page bridge only accepts messages from the tab's own start origin; no remote debugging port is opened. |
+| 🧭 **Agent Hub first** | The Agent Hub is the first web tab and Defrostr starts on it (**⚙️ Settings → Start on**). Without an agent it keeps the previous start behaviour. |
+| 🖱️ **Scrolling** | Navigation rail and dialogs scroll with scrollbar and mouse wheel, and dialogs fit small screens and high DPI scaling. |
+
+---
+
+## 📜 Previous Release: v0.9.2 — `v0.9.2 - Mammouth Defroster 9000` (Defrostr)
+
+> `v0.9.2` adds the **🧭 Agent Hub**: embed any self-hosted agent web UI (for example Hermes Agent, OpenClaw, LM Studio or Bionic GPT) in one cockpit tab, with an isolated browser profile per agent, an optional loopback sign-in command, and the new `agent_web` / `agent_web:<id>` scheduler targets.
+
+| Area | What changed for you |
+| :--- | :--- |
+| 🧭 **Agent Hub tab** | One tab with an agent dropdown, `🔄 Reload`, `🔑 Sign in`, and a lazily created WebView2 per agent (`./data/agent_profiles/<id>`). Hidden by default; toggle it under **Visible Provider Tabs** or pick it as **Default Chat Tab**. |
+| ⚙️ **Agent editor** | Add / edit / remove agents in **⚙️ Settings → 🧭 Agent Hub**: name, URL (`http`/`https` only, warning for plain `http` to non-loopback hosts), optional sign-in command, optional composer/send CSS selectors. |
+| 🔑 **Loopback sign-in** | The optional sign-in command runs without a shell (30 s timeout, no console window). Its first http(s) link is opened only if the host matches the agent URL; the link is never logged, stored or displayed. |
+| ⏱️ **Scheduler** | `agent_web` targets the active agent, `agent_web:<id>` a specific one (unknown ids are rejected); `target="auto"` maps to `agent_web` when the Agent Hub is the default chat tab. |
+
+---
+
+## 📜 Previous Release: v0.9.1 — `v0.9.1 - Mammouth Defroster 9000` (Defrostr)
 
 > `v0.9.1` adds a clear inline Gemini MCP unlock checklist directly inside the `✨ Gemini Web` header banner and `✨ Gemini URL` dialog (clarifying that no separate Developer account is needed — any personal 18+ Google account works via *Gemini Apps Activity* + *Gemini Apps Developer Mode*) and replaces narrow `EU/DE` references with global `"some countries"` wording.
 

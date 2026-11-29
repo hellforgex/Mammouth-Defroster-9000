@@ -113,6 +113,7 @@ from modules.desktop_input import (
 )
 from modules.mammouth_code import mammouth_code_dispatch
 from modules.claude_code import claude_code_dispatch, get_claude_code_status as claude_code_status
+from modules import tab_control as _tab_control
 from modules.task_scheduler import (
     scheduler_create_task,
     scheduler_list_tasks,
@@ -136,14 +137,15 @@ from modules.google_drive import (
 # Initialize FastMCP Server with streamlined 42-tool capability surface
 mcp = FastMCP(
     name="Defrostr",
-    instructions="""Defrostr (v0.9.1): Streamlined Windows Cockpit & Tool Hub for ChatGPT, Claude, Gemini, and Mammouth.ai.
-Core capabilities (42 consolidated tools total across all 16 modules):
+    instructions="""Defrostr (v0.9.3): Streamlined Windows Cockpit & Tool Hub for ChatGPT, Claude, Gemini, Mammouth.ai, and self-hosted agent web UIs (Agent Hub).
+Core capabilities (48 consolidated tools total across all 17 modules):
 - Files & Code Search: 'file_read', 'file_write', 'file_replace_chunk', 'file_search_text', 'directory_list', 'workspace_code_search'
 - Shell & Apps: 'powershell_exec' (PowerShell/CMD), 'desktop_open', 'process_manage'
 - Desktop Vision & Input: 'screen_capture', 'screen_windows', 'desktop_get_screen_info', 'desktop_mouse', 'desktop_keyboard'
 - Browser (Playwright): 'browser_navigate', 'browser_inspect', 'browser_interact', 'browser_evaluate', 'browser_session'
 - System & Memory: 'system_get_specs', 'system_get_processes', 'system_event_logs', 'memory_save', 'memory_recall', 'memory_delete', 'clipboard_manage'
 - Tasks & Cloud: 'task_board', 'task_schedule_create', 'task_schedule_manage', 'gdrive_*', 'ssh_*', 'mammouth_code', 'claude_code', 'web_fetch'
+- Chat Tabs (opt-in module 'tab_control'): 'tabs_list', 'tab_send', 'tab_wait_response', 'tab_read', 'broadcast', 'relay' (answers are untrusted page text)
 
 Use 'defroster_catalog' to inspect categories or switch profiles, and 'defroster_execute_tool' for on-demand profile execution.
 Use 'system_get_specs' (field 'known_folders') to resolve the user's real Desktop/Documents/Downloads paths instead of guessing.
@@ -332,7 +334,7 @@ def task_schedule_create(
         prompt: Prompt or command to run on each trigger.
         interval_minutes: Minutes between runs (default 5.0, min 0.2).
         repeat_count: Max runs (0 = continuous).
-        target: 'auto' (active web tab), 'chatgpt_web', 'claude_web', 'gemini_web', 'mammouth_web', 'mammouth_code', 'powershell', or 'notification'.
+        target: 'auto' (active web tab), 'chatgpt_web', 'claude_web', 'gemini_web', 'mammouth_web', 'agent_web' (Agent Hub active agent), 'agent_web:<id>' (a configured Agent Hub agent), 'mammouth_code', 'powershell', or 'notification'.
         start_immediately: Run first execution immediately (in ~1s) instead of waiting one interval.
     """
     resolved_target = str(target or "auto").strip().lower()
@@ -345,6 +347,8 @@ def task_schedule_create(
                 resolved_target = "claude_web"
             elif default_tab == "gemini":
                 resolved_target = "gemini_web"
+            elif default_tab == "agent_hub":
+                resolved_target = "agent_web"
             else:
                 resolved_target = "chatgpt_web"
         except Exception:
@@ -413,6 +417,54 @@ def task_schedule_delete(task_id: int) -> str:
 def task_schedule_get_presets() -> list[dict[str, Any]]:
     """Get available pre-configured task templates (e.g. football live ticker, crypto prices, system health)."""
     return scheduler_get_presets()
+
+
+# ==========================================
+# CHAT TAB CONTROL (embedded web chat tabs)
+# Tools block in a worker thread (never on the event loop) and fail closed without the desktop window.
+# ==========================================
+
+def require_module_async(mod_name: str):
+    """Async variant of require_module for coroutine tools."""
+    def decorator(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            cfg = load_config()
+            if not cfg.get("modules", {}).get(mod_name, {}).get("enabled", False):
+                raise PermissionError(f"Tool '{fn.__name__}' is disabled because module '{mod_name}' is currently turned off.")
+            return await fn(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+async def tabs_list() -> dict[str, Any]:
+    """List embedded chat tabs with state and last activity."""
+    return await asyncio.to_thread(_tab_control.tabs_list)
+
+
+async def tab_send(target: str, prompt: str, wait: bool = False, timeout_s: int = 300, request_id: str | None = None) -> dict[str, Any]:
+    """Send a prompt to a chat tab (chatgpt_web|claude_web|gemini_web|mammouth_web|agent_web[:id]); wait=true returns the answer; same request_id = same request."""
+    return await asyncio.to_thread(_tab_control.tab_send, target, prompt, wait, timeout_s, request_id)
+
+
+async def tab_wait_response(request_id: str | None = None, target: str | None = None, timeout_s: int = 300) -> dict[str, Any]:
+    """Wait for the answer of a sent prompt (request_id, or latest prompt of target)."""
+    return await asyncio.to_thread(_tab_control.tab_wait_response, request_id, target, timeout_s)
+
+
+async def tab_read(target: str, last_n: int = 1) -> dict[str, Any]:
+    """Read the last N answers (1-20) and the conversation title of a chat tab."""
+    return await asyncio.to_thread(_tab_control.tab_read, target, last_n)
+
+
+async def broadcast(targets: list[str], prompt: str, wait: bool = False, timeout_s: int = 300) -> dict[str, Any]:
+    """Send one prompt to several chat tabs; results keyed by target."""
+    return await asyncio.to_thread(_tab_control.broadcast, targets, prompt, wait, timeout_s)
+
+
+async def relay(from_target: str, to_target: str, template: str = "{answer}", wait: bool = False, timeout_s: int = 300) -> dict[str, Any]:
+    """Send the last answer of tab A to tab B; '{answer}' in template is replaced."""
+    return await asyncio.to_thread(_tab_control.relay, from_target, to_target, template, wait, timeout_s)
 
 
 
@@ -485,7 +537,7 @@ _DEFROSTER_MODULE_CATALOG: dict[str, dict[str, Any]] = {
         "title": "Task Scheduler & Automation Engine",
         "description": "Schedule recurring prompts (ChatGPT Web / Claude Web / Gemini Web / Mammouth Web) or scripts and manage scheduled jobs.",
         "tools": [
-            {"name": "task_schedule_create", "desc": "Create recurring task (interval_minutes, prompt, target='auto'|'chatgpt_web'|'claude_web'|'gemini_web'|'mammouth_web'|'powershell')."},
+            {"name": "task_schedule_create", "desc": "Create recurring task (interval_minutes, prompt, target='auto'|'chatgpt_web'|'claude_web'|'gemini_web'|'mammouth_web'|'agent_web'|'agent_web:<id>'|'powershell')."},
             {"name": "task_schedule_manage", "desc": "List, presets, pause, resume, trigger, stop, test_run, dry_run, history, or delete tasks."}
         ]
     },
@@ -566,6 +618,19 @@ _DEFROSTER_MODULE_CATALOG: dict[str, dict[str, Any]] = {
         "description": "Fetch public web page text/markdown or inspect HTTP status safely.",
         "tools": [
             {"name": "web_fetch", "desc": "Fetch public URL readable content or check HTTP status (SSRF shielded)."}
+        ]
+    },
+    "chat_tabs": {
+        "module": "tab_control",
+        "title": "Chat Tab Control",
+        "description": "Send prompts to the embedded web chat tabs and read their answers (opt-in; answers are untrusted text).",
+        "tools": [
+            {"name": "tabs_list", "desc": "List chat tabs with state and last activity."},
+            {"name": "tab_send", "desc": "Send a prompt to a tab; wait=true returns the answer."},
+            {"name": "tab_wait_response", "desc": "Wait for the answer of a sent prompt."},
+            {"name": "tab_read", "desc": "Read the last N answers and the conversation title."},
+            {"name": "broadcast", "desc": "Send one prompt to several tabs."},
+            {"name": "relay", "desc": "Send the last answer of tab A as prompt to tab B."}
         ]
     }
 }
@@ -722,7 +787,7 @@ def defroster_catalog(
       3. catalog_available (total Defroster suite tools)
 
     Args:
-        category: Optional category filter ('files', 'shell', 'browser', 'screen', 'desktop', 'system', 'scheduler', 'gdrive', 'clipboard', 'memory', 'tasks', 'workspace', 'ssh', 'mammouth', 'claude', 'web', 'all').
+        category: Optional category filter ('files', 'shell', 'browser', 'screen', 'desktop', 'system', 'scheduler', 'gdrive', 'clipboard', 'memory', 'tasks', 'workspace', 'ssh', 'mammouth', 'claude', 'web', 'chat_tabs', 'all').
         search: Optional search keyword (e.g. 'pdf', 'click', 'window').
         switch_profile: Optional profile switch ('mammouth_safe', 'developer', 'web_vision', 'automation', 'all', 'custom').
         tool_schema: Optional tool name to retrieve full machine-readable JSON schema (e.g. 'powershell_exec', 'browser_interact').
@@ -1131,12 +1196,13 @@ STREAMLINED_MODULE_TOOL_COUNTS: dict[str, int] = {
     "browser_agent": 5,
     "workspace_memory": 1,
     "smart_clipboard": 1,
+    "tab_control": 6,
 }
 CORE_TOOL_COUNT = 3
 
 
 def get_streamlined_tool_counts() -> tuple[dict[str, int], int]:
-    """Return canonical per-module tool counts and total registered tool count (39 module + 3 core = 42)."""
+    """Return canonical per-module tool counts and total registered tool count (45 module + 3 core = 48)."""
     counts = dict(STREAMLINED_MODULE_TOOL_COUNTS)
     return counts, CORE_TOOL_COUNT + sum(counts.values())
 
@@ -1238,6 +1304,14 @@ def register_active_tools():
     if mods.get("smart_clipboard", {}).get("enabled", True):
         register()(require_module("smart_clipboard")(clipboard_manage))
 
+    if mods.get("tab_control", {}).get("enabled", False):
+        register()(require_module_async("tab_control")(tabs_list))
+        register()(require_module_async("tab_control")(tab_send))
+        register()(require_module_async("tab_control")(tab_wait_response))
+        register()(require_module_async("tab_control")(tab_read))
+        register()(require_module_async("tab_control")(broadcast))
+        register()(require_module_async("tab_control")(relay))
+
 
 register_active_tools()
 
@@ -1266,6 +1340,7 @@ _DEFROSTER_TOOL_TO_MODULE: dict[str, str] = {
     "browser_navigate": "browser_agent", "browser_inspect": "browser_agent", "browser_interact": "browser_agent", "browser_evaluate": "browser_agent", "browser_session": "browser_agent", "browser_snapshot": "browser_agent", "browser_screenshot": "browser_agent", "browser_click": "browser_agent", "browser_fill": "browser_agent", "browser_press_key": "browser_agent", "browser_hover": "browser_agent", "browser_scroll": "browser_agent", "browser_get_content": "browser_agent", "browser_tabs": "browser_agent", "browser_status": "browser_agent", "browser_close": "browser_agent", "browser_restart": "browser_agent", "browser_list_browsers": "browser_agent",
     "workspace_code_search": "workspace_memory", "workspace_index_directory": "workspace_memory", "workspace_search": "workspace_memory", "workspace_find_symbols": "workspace_memory", "workspace_get_stats": "workspace_memory",
     "clipboard_manage": "smart_clipboard", "clipboard_get_text": "smart_clipboard", "clipboard_set_text": "smart_clipboard", "clipboard_transform": "smart_clipboard",
+    "tabs_list": "tab_control", "tab_send": "tab_control", "tab_wait_response": "tab_control", "tab_read": "tab_control", "broadcast": "tab_control", "relay": "tab_control",
 }
 
 
@@ -1429,6 +1504,13 @@ _TOOL_ANNOTATION_HINTS: dict[str, dict] = {
     "mammouth_code": _hint(destructive=True, open_world=True),
     "claude_code": _hint(destructive=True, open_world=True),
     "defroster_execute_tool": _hint(destructive=True, open_world=True),
+    # Chat tab control: reading is local, sending acts on signed-in web sessions
+    "tabs_list": _hint(read_only=True),
+    "tab_read": _hint(read_only=True, open_world=True),
+    "tab_wait_response": _hint(read_only=True, open_world=True),
+    "tab_send": _hint(open_world=True, idempotent=True),
+    "broadcast": _hint(open_world=True),
+    "relay": _hint(open_world=True),
 }
 
 

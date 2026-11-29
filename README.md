@@ -18,7 +18,7 @@
   <img src="assets/cockpit_dark.png" alt="Cockpit dashboard (dark mode)" width="95%">
 </p>
 
-**Contents:** [Quickstart](#-quickstart) · [Connect to ChatGPT, Claude, Gemini or Mammouth.ai](#-connect-to-chatgpt-claude-gemini-or-mammouthai) · [Exposure modes](#-exposure-modes) · [Safety defaults](#%EF%B8%8F-safety-defaults) · [What's new](#-whats-new-in-v090-cumulative-since-v082) · [Modules](#%EF%B8%8F-modules--tools) · [FAQ](#-faq) · [Developers](#-for-developers) · [Disclaimer](#%EF%B8%8F-disclaimer)
+**Contents:** [Quickstart](#-quickstart) · [Connect to ChatGPT, Claude, Gemini or Mammouth.ai](#-connect-to-chatgpt-claude-gemini-or-mammouthai) · [Exposure modes](#-exposure-modes) · [Safety defaults](#%EF%B8%8F-safety-defaults) · [What's new](#-whats-new-in-v092-cumulative-since-v082) · [Modules](#%EF%B8%8F-modules--tools) · [FAQ](#-faq) · [Developers](#-for-developers) · [Disclaimer](#%EF%B8%8F-disclaimer)
 
 ---
 
@@ -26,7 +26,7 @@
 
 No Python, Git or terminal needed — the release is a self-contained package.
 
-1. **Download** [`MammouthDefroster9000-v0.9.1-windows-x64.zip`](https://github.com/hellforgex/Mammouth-Defroster-9000/releases/latest) (~133 MB).
+1. **Download** [`MammouthDefroster9000-v0.9.2-windows-x64.zip`](https://github.com/hellforgex/Mammouth-Defroster-9000/releases/latest) (~133 MB).
 2. **Extract** it anywhere, e.g. `C:\MammouthDefroster9000`.
 3. **Start** `start_gui.bat` (or `MammouthDefroster9000.exe`).
 4. **Pick an exposure mode** ([see below](#-exposure-modes)) and click **`▶ Start Server`**.
@@ -112,8 +112,18 @@ Tunnels are **never started automatically** unless you enable `auto_tunnel` your
 
 ---
 
-## ✨ What's New in v0.9.1 (Cumulative since v0.8.2)
+## ✨ What's New in v0.9.3 (Cumulative since v0.8.2)
 
+- **Chat Tab Control & Agent Hub First (v0.9.3):**
+  - Six new MCP tools in the opt-in **Chat Tab Control** module (off by default): `tabs_list`, `tab_send`, `tab_wait_response`, `tab_read`, `broadcast` and `relay`. MCP clients can now send a prompt to an embedded chat tab (ChatGPT, Claude, Gemini, Mammouth or an Agent Hub agent), wait for the finished answer and read it back. One prompt per tab at a time (others queue), idempotent `request_id`, clear errors for signed-out tabs and timeouts.
+  - Answers are untrusted page text: size-capped, stripped of control characters, never executed, and marked as tab output in every result. A page bridge only accepts messages from the tab's own start origin; no remote debugging port is opened.
+  - The **🧭 Agent Hub** is now the first web tab, and Defrostr starts on it (**⚙️ Settings → Start on**, default *Agent Hub*; falls back to the default chat tab while the hub is off or has no agent).
+  - Dialogs, the navigation rail and the settings pages scroll (scrollbar and mouse wheel) and fit small screens and high DPI scaling.
+- **Agent Hub — Embed Any Self-Hosted Agent Web UI (v0.9.2):**
+  - A new **`🧭 Agent Hub`** tab embeds any self-hosted agent web UI (for example Hermes Agent, OpenClaw, LM Studio or Bionic GPT). Pick an agent from the dropdown; each one runs in its own isolated WebView2 profile (`./data/agent_profiles/<id>`).
+  - Manage agents under **⚙️ Settings → 🧭 Agent Hub** (name, URL, optional sign-in command, optional composer/send CSS selectors). The tab is hidden until enabled via **Visible Provider Tabs** (adding the first agent enables it).
+  - Optional loopback sign-in command: an argument list run without a shell (30 s timeout). Its first http(s) link is opened only when the host matches the agent URL, and it is never logged or stored.
+  - New scheduler targets: `agent_web` (active agent) and `agent_web:<id>` (a specific agent).
 - **Gemini Unlock Header Banner & Global "Some Countries" Onboarding (v0.9.1):**
   - Added an inline dismissible setup guide right inside the `✨ Gemini Web` header banner (`gemini_hint_bar`) and `✨ Gemini URL` dialog clarifying that no separate Google Developer account is required — any personal 18+ Google account works by enabling *Gemini Apps Activity* (`⚙️ Settings → Activity`) and *Gemini Apps Developer Mode* (`⚙️ Settings → Gemini Apps Developer Mode` at `?hl=en`).
   - Replaced region-specific wording (`EU/DE`) across the app and docs with clear `"some countries"` guidance covering all localized Gemini regions.
@@ -144,7 +154,7 @@ Full history: [`CHANGELOG.md`](CHANGELOG.md) · [`RELEASE_NOTES.md`](RELEASE_NOT
   <img src="assets/cockpit_tools.png" alt="Module overview in the cockpit" width="95%">
 </p>
 
-16 switchable modules (39 module tools) plus 3 always-on core hub tools (`defroster_catalog`, `defroster_health_check`, `defroster_execute_tool`) = **42 streamlined tools**. Defaults as shipped in `config.example.json`.
+17 switchable modules (45 module tools) plus 3 always-on core hub tools (`defroster_catalog`, `defroster_health_check`, `defroster_execute_tool`) = **48 streamlined tools**. Defaults as shipped in `config.example.json`.
 
 | Module | Default | Tools | What it does | Canonical tools |
 | :--- | :---: | :---: | :--- | :--- |
@@ -164,6 +174,7 @@ Full history: [`CHANGELOG.md`](CHANGELOG.md) · [`RELEASE_NOTES.md`](RELEASE_NOT
 | 🔑 PuTTY & SSH | ⛔ off | 3 | Run commands and transfer files on saved SSH hosts (plink / pscp), DPAPI-encrypted host store | `ssh_hosts`, `ssh_exec_command`, `ssh_transfer_file` |
 | 💻 Mammouth Code CLI | ⛔ off | 1 | Install/update, sync MCP config, launch terminal and run headless tasks with Mammouth Code CLI | `mammouth_code` |
 | 🌐 Web Scraper | ⛔ off | 1 | Fetch pages as Markdown and check endpoint status (SSRF shield) | `web_fetch` |
+| 🗂️ Chat Tab Control | ⛔ off | 6 | Send prompts to the embedded chat tabs and read the answers back (answers are untrusted text); included in the *Tasks & Automation* and *Full* profiles | `tabs_list`, `tab_send`, `tab_wait_response`, `tab_read`, `broadcast`, `relay` |
 
 Global hotkey to summon the cockpit: `Ctrl+Shift+M`.
 

@@ -19,6 +19,11 @@ from collections.abc import Callable
 import customtkinter as ctk
 import pyperclip
 
+try:
+    from modules.tab_control import build_bridge_script, build_bridge_command_script
+except ImportError:  # modules/ directory on sys.path (frozen builds, legacy imports)
+    from tab_control import build_bridge_script, build_bridge_command_script
+
 HAS_WEBVIEW2 = False
 _INIT_ERROR = ""
 _DOWNLOAD_COUNT_LOCK = threading.Lock()
@@ -79,6 +84,28 @@ def _is_trusted_web_origin(source: Any, start_url: Any = None) -> bool:
         if start_host and host == start_host:
             return True
     return False
+
+def _is_tab_bridge_origin(source: Any, start_url: Any) -> bool:
+    """True if a tab-control bridge message comes from the tab's own start origin.
+
+    Scheme, host and port must all equal the configured start page (so a plain-http agent UI on
+    127.0.0.1:<port> works, but no other site, port or scheme can report answers for the tab)."""
+    if not isinstance(source, str) or not source or not isinstance(start_url, str) or not start_url:
+        return False
+    try:
+        src = urllib.parse.urlsplit(source)
+        start = urllib.parse.urlsplit(start_url)
+        src_port = src.port or (443 if src.scheme == "https" else 80)
+        start_port = start.port or (443 if start.scheme == "https" else 80)
+    except Exception:
+        return False
+    if src.scheme.lower() not in ("https", "http") or not src.hostname:
+        return False
+    return (
+        src.scheme.lower() == start.scheme.lower()
+        and (src.hostname or "").lower() == (start.hostname or "").lower()
+        and src_port == start_port
+    )
 
 if sys.platform == "win32":
     try:
@@ -378,9 +405,20 @@ class MammouthBrowserFrame(ctk.CTkFrame):
         brand_name: str | None = None,
         log_cb: Callable[[str], None] | None = None,
         language: str | None = None,
+        composer_selector: str | None = None,
+        send_selector: str | None = None,
+        response_selector: str | None = None,
         **kwargs
     ):
         super().__init__(master, **kwargs)
+        # Optional per-site CSS selectors (Agent Hub); empty = generic composer/send heuristics
+        self.composer_selector = str(composer_selector or "").strip()
+        self.send_selector = str(send_selector or "").strip()
+        self.response_selector = str(response_selector or "").strip()
+        # Chat tab control: page bridge (opt-in) and the callback that receives its events
+        self.tab_bridge_enabled = False
+        self.tab_event_cb: Callable[[dict[str, Any]], None] | None = None
+        self._tab_bridge_registered = False
         self.get_mcp_url_cb = get_mcp_url_cb
         self.start_url = start_url or "https://mammouth.ai"
         if brand_name:
@@ -822,6 +860,14 @@ class MammouthBrowserFrame(ctk.CTkFrame):
                             core.DownloadStarting += self._on_download_starting
                         except Exception:
                             pass
+
+                        # 5. Chat tab control bridge (only when tab control is enabled)
+                        if getattr(self, "tab_bridge_enabled", False) and not getattr(self, "_tab_bridge_registered", False):
+                            try:
+                                core.AddScriptToExecuteOnDocumentCreated(self._tab_bridge_script())
+                                self._tab_bridge_registered = True
+                            except Exception:
+                                pass
                 except Exception:
                     pass
 
@@ -867,6 +913,9 @@ class MammouthBrowserFrame(ctk.CTkFrame):
                     current_uri = str(self.edge.webview.Source) if hasattr(self.edge.webview, "Source") else self.start_url
                     if current_uri and not current_uri.lower().startswith("about:blank"):
                         self._nav_completed = True
+                    # Pages loaded before the bridge was registered get it injected once (the bridge is idempotent)
+                    if getattr(self, "tab_bridge_enabled", False) and _is_tab_bridge_origin(current_uri, getattr(self, "start_url", None)):
+                        self._safe_ui_call(self._inject_tab_bridge_now, force_async=True)
                     if current_uri and hasattr(self, "lbl_url"):
                         self._safe_ui_call(lambda u=current_uri: self.lbl_url.configure(text=f"🔒 {u}") if hasattr(self, "lbl_url") else None, force_async=True)
                     # Fallback: enforce ?hl=en (or /devmode?hl=en post-login) if Google landed on a non-English route
@@ -1114,6 +1163,24 @@ class MammouthBrowserFrame(ctk.CTkFrame):
             except Exception:
                 pass
 
+    def navigate(self, url: str) -> bool:
+        """Load a URL in this WebView2 (initializing it first if needed) without changing start_url.
+
+        Used for one-use sign-in links: the URL is neither stored on the frame nor logged."""
+        if not url or not isinstance(url, str):
+            return False
+        if not HAS_WEBVIEW2:
+            return False
+        if not self.is_embedded:
+            self.ensure_initialized()
+        if self.edge:
+            try:
+                self.edge.load_url(url)
+                return True
+            except Exception:
+                return False
+        return False
+
     def open_gemini_devmode(self):
         """Navigate the Gemini WebView2 tab directly to the English Developer Mode MCP panel."""
         devmode_url = "https://gemini.google.com/devmode?hl=en"
@@ -1209,6 +1276,21 @@ class MammouthBrowserFrame(ctk.CTkFrame):
                 source = args.Source
             except Exception:
                 source = None
+
+            # Chat tab control bridge events: accepted only from the tab's own start origin
+            if isinstance(parsed_data, dict) and parsed_data.get("type") == "df_tab":
+                cb = getattr(self, "tab_event_cb", None)
+                if (
+                    callable(cb)
+                    and getattr(self, "tab_bridge_enabled", False)
+                    and _is_tab_bridge_origin(source, getattr(self, "start_url", None))
+                ):
+                    try:
+                        cb(parsed_data)
+                    except Exception:
+                        pass
+                return
+
             if not _is_trusted_web_origin(source, getattr(self, "start_url", None)):
                 return
 
@@ -1246,6 +1328,74 @@ class MammouthBrowserFrame(ctk.CTkFrame):
                 return
         except Exception:
             pass
+
+    # ------------------------------------------------------------------
+    # Chat tab control (send prompt / read answer through the page bridge)
+    # ------------------------------------------------------------------
+    def _tab_bridge_script(self) -> str:
+        return build_bridge_script({
+            "composer": getattr(self, "composer_selector", ""),
+            "send": getattr(self, "send_selector", ""),
+            "response": getattr(self, "response_selector", ""),
+        })
+
+    def set_tab_bridge(self, enabled: bool, event_cb: Callable[[dict[str, Any]], None] | None = None):
+        """Enable/disable the page bridge. UI thread. Disabling makes the host ignore bridge events."""
+        self.tab_bridge_enabled = bool(enabled)
+        if event_cb is not None:
+            self.tab_event_cb = event_cb
+        if not self.tab_bridge_enabled or not self.is_embedded or not self.edge or self._tab_bridge_registered:
+            return
+        try:
+            core = self.edge.webview.CoreWebView2
+            if core is not None:
+                core.AddScriptToExecuteOnDocumentCreated(self._tab_bridge_script())
+                self._tab_bridge_registered = True
+                self._inject_tab_bridge_now()
+        except Exception:
+            pass
+
+    def _inject_tab_bridge_now(self):
+        try:
+            wv = self.edge.webview if self.edge else None
+            core = getattr(wv, "CoreWebView2", None) if wv is not None else None
+            if core is not None:
+                core.ExecuteScriptAsync(self._tab_bridge_script())
+        except Exception:
+            pass
+
+    def tab_bridge_command(self, command: dict[str, Any]) -> bool:
+        """Run one bridge command in the page. UI thread. False if the WebView is not ready."""
+        if not HAS_WEBVIEW2 or not self.is_embedded or not self.edge or not getattr(self, "tab_bridge_enabled", False):
+            return False
+        try:
+            core = self.edge.webview.CoreWebView2
+            if core is None:
+                return False
+            core.ExecuteScriptAsync(build_bridge_command_script(command))
+            return True
+        except Exception:
+            return False
+
+    def cdp_insert_text(self, text: str):
+        """Start a trusted DevTools 'Input.insertText' into the focused element. UI thread; returns the Task or None."""
+        if not HAS_WEBVIEW2 or not self.is_embedded or not self.edge:
+            return None
+        try:
+            core = self.edge.webview.CoreWebView2
+            if core is None:
+                return None
+            return core.CallDevToolsProtocolMethodAsync("Input.insertText", json.dumps({"text": str(text)}))
+        except Exception:
+            return None
+
+    def current_source(self) -> str:
+        try:
+            if self.edge and hasattr(self.edge, "webview"):
+                return str(self.edge.webview.Source or "")
+        except Exception:
+            pass
+        return ""
 
     def request_quota_refresh(self):
         """Deprecated no-op: In-page DOM quota scraping removed for absolute stability."""
@@ -1396,6 +1546,8 @@ class MammouthBrowserFrame(ctk.CTkFrame):
 
                 clean_text = json.dumps(prompt)
                 submit_flag = "true" if auto_submit else "false"
+                composer_sel = json.dumps(str(getattr(self, "composer_selector", "") or ""))
+                send_sel = json.dumps(str(getattr(self, "send_selector", "") or ""))
 
                 # 3. Wait for WebView2 CoreWebView2 and initial navigation to settle
                 if not self.edge or not hasattr(self.edge, "webview"):
@@ -1433,6 +1585,13 @@ class MammouthBrowserFrame(ctk.CTkFrame):
                             return !!(el && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0));
                         }}
                         function findChatInput() {{
+                            var customComposer = {composer_sel};
+                            if (customComposer) {{
+                                try {{
+                                    var cc = document.querySelector(customComposer);
+                                    if (cc && isElementVisible(cc)) return cc;
+                                }} catch(e) {{}}
+                            }}
                             var selectors = [
                                 '#prompt-textarea[contenteditable="true"]',
                                 '#prompt-textarea',
@@ -1597,6 +1756,13 @@ class MammouthBrowserFrame(ctk.CTkFrame):
 
                             // 3. Robust multilingual and SVG send button finder
                             function findSendBtn(allowGenericFallback) {{
+                                var customSend = {send_sel};
+                                if (customSend) {{
+                                    try {{
+                                        var cs = document.querySelector(customSend);
+                                        if (cs && isElementVisible(cs)) return cs;
+                                    }} catch(e) {{}}
+                                }}
                                 var badWords = [
                                     'attach', 'file', 'upload', 'joint', 'fichier', 'plus', 'add', 'hinzuf', 'anhäng', 'datei', 'hochladen',
                                     'audio', 'mic', 'micro', 'mikro', 'search', 'suche', 'websuche', 'recherch', 'model', 'modell',

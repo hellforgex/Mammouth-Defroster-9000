@@ -757,7 +757,7 @@ wheels = [
 
 [[package]]
 name = "mammouth-defroster-9000"
-version = "0.9.1"
+version = "0.9.3"
 source = { virtual = "." }
 dependencies = [
     { name = "customtkinter" },

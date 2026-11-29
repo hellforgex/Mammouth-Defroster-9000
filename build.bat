@@ -6,8 +6,13 @@ echo   Mammouth Defroster 9000 - Production Build Script
 echo ===================================================
 
 REM 0. Ensure existing processes are closed
-taskkill /F /IM MammouthDefroster9000.exe 2>nul
-taskkill /F /IM MammouthDefroster9000-server.exe 2>nul
+REM    Set DEFROSTR_KEEP_RUNNING=1 to build without stopping a running (older) installed instance.
+if /I not "%DEFROSTR_KEEP_RUNNING%"=="1" (
+    taskkill /F /IM MammouthDefroster9000.exe 2>nul
+    taskkill /F /IM MammouthDefroster9000-server.exe 2>nul
+) else (
+    echo DEFROSTR_KEEP_RUNNING=1: leaving running Defrostr instances untouched.
+)
 
 REM 1. Clean previous build artifacts
 if exist "build" rd /s /q "build"
@@ -62,20 +67,20 @@ copy "install.ps1" "dist\MammouthDefroster9000\" /Y
 if exist "cloudflared.exe" copy "cloudflared.exe" "dist\MammouthDefroster9000\" /Y
 
 echo ===================================================
-echo   Packaging release ZIP: MammouthDefroster9000-v0.9.1-windows-x64.zip
+echo   Packaging release ZIP: MammouthDefroster9000-v0.9.3-windows-x64.zip
 echo ===================================================
-powershell -Command "Compress-Archive -Path 'dist\MammouthDefroster9000\*' -DestinationPath '..\MammouthDefroster9000-v0.9.1-windows-x64.zip' -Force"
-%PYTHON_EXE% -c "import hashlib; h = hashlib.sha256(open('..\MammouthDefroster9000-v0.9.1-windows-x64.zip', 'rb').read()).hexdigest().lower(); open('..\MammouthDefroster9000-v0.9.1-windows-x64.zip.sha256', 'w').write(h + '\n')"
+powershell -Command "Compress-Archive -Path 'dist\MammouthDefroster9000\*' -DestinationPath '..\MammouthDefroster9000-v0.9.3-windows-x64.zip' -Force"
+%PYTHON_EXE% -c "import hashlib; h = hashlib.sha256(open('..\MammouthDefroster9000-v0.9.3-windows-x64.zip', 'rb').read()).hexdigest().lower(); open('..\MammouthDefroster9000-v0.9.3-windows-x64.zip.sha256', 'w').write(h + '\n')"
 
 echo ===================================================
-echo   Syncing to unpacked test directory: ..\MammouthDefroster9000-v0.9.1
+echo   Syncing to unpacked test directory: ..\MammouthDefroster9000-v0.9.3
 echo ===================================================
-if not exist "..\MammouthDefroster9000-v0.9.1" mkdir "..\MammouthDefroster9000-v0.9.1"
-robocopy "dist\MammouthDefroster9000" "..\MammouthDefroster9000-v0.9.1" /E /NP /NFL /NDL /R:0 /W:0 /XF config.json oauth.db tasks.db memory.db hosts.json credentials.json /XD data workspace
+if not exist "..\MammouthDefroster9000-v0.9.3" mkdir "..\MammouthDefroster9000-v0.9.3"
+robocopy "dist\MammouthDefroster9000" "..\MammouthDefroster9000-v0.9.3" /E /NP /NFL /NDL /R:0 /W:0 /XF config.json oauth.db tasks.db memory.db hosts.json credentials.json /XD data workspace
 
 if not exist "..\releases" mkdir "..\releases"
-copy "..\MammouthDefroster9000-v0.9.1-windows-x64.zip" "..\releases\" /Y
-copy "..\MammouthDefroster9000-v0.9.1-windows-x64.zip.sha256" "..\releases\" /Y
+copy "..\MammouthDefroster9000-v0.9.3-windows-x64.zip" "..\releases\" /Y
+copy "..\MammouthDefroster9000-v0.9.3-windows-x64.zip.sha256" "..\releases\" /Y
 
 echo ===================================================
 echo   Build completed successfully! Output: dist\MammouthDefroster9000

@@ -26,7 +26,9 @@ DB_PATH = BASE_DIR / "tasks.db"
 MAX_NAME_LENGTH = 256
 MAX_PROMPT_LENGTH = 65536
 VALID_STATUSES = {"active", "paused", "completed", "stopped"}
-VALID_TARGETS = {"mammouth_web", "chatgpt_web", "claude_web", "gemini_web", "mammouth_code", "powershell", "notification"}
+VALID_TARGETS = {"mammouth_web", "chatgpt_web", "claude_web", "gemini_web", "agent_web", "mammouth_code", "powershell", "notification"}
+# 'agent_web' targets the Agent Hub's active agent; 'agent_web:<id>' pins a configured agent.
+AGENT_TARGET_PREFIX = "agent_web:"
 
 # Built-in high-value presets
 PRESET_TEMPLATES = [
@@ -166,6 +168,27 @@ def _shell_module_enabled() -> bool:
         return False
 
 
+def _normalize_target(target: Any) -> tuple[str | None, str]:
+    """Return (clean_target | None, error). None without error means 'unknown target'.
+
+    'agent_web:<id>' is validated against the configured Agent Hub agents (fail closed).
+    """
+    clean = str(target if target is not None else "").lower().strip()
+    if clean == "agent_web" or clean.startswith(AGENT_TARGET_PREFIX):
+        from modules.agent_hub import validate_agent_target
+        hub_cfg: dict[str, Any] = {}
+        if clean.startswith(AGENT_TARGET_PREFIX):
+            try:
+                from config import load_config
+                hub_cfg = load_config().get("agent_hub", {}) or {}
+            except Exception:
+                hub_cfg = {}
+        return validate_agent_target(clean, hub_cfg)
+    if clean in VALID_TARGETS:
+        return clean, ""
+    return None, ""
+
+
 def scheduler_get_presets() -> list[dict[str, Any]]:
     """Return available pre-configured templates."""
     return [dict(p) for p in PRESET_TEMPLATES]
@@ -188,7 +211,8 @@ def scheduler_create_task(
         prompt: Action prompt to trigger in Mammouth chat or headless runner
         interval_seconds: Interval in seconds between triggers (minimum 10s)
         repeat_count: 0 for unlimited / continuous, or positive int for max executions
-        target: 'mammouth_web', 'chatgpt_web', 'claude_web', 'gemini_web', 'mammouth_code', 'powershell', or 'notification'
+        target: 'mammouth_web', 'chatgpt_web', 'claude_web', 'gemini_web', 'agent_web' (Agent Hub active agent),
+            'agent_web:<id>' (a configured Agent Hub agent), 'mammouth_code', 'powershell', or 'notification'
         auto_submit: Whether to automatically send the prompt in chat
         switch_tab: Whether to focus the target chat tab upon trigger
         start_immediately: If True, first trigger occurs in 2 seconds; otherwise after interval
@@ -203,8 +227,10 @@ def scheduler_create_task(
 
     clean_interval = max(10, int(interval_seconds))
     clean_repeats = max(0, int(repeat_count))
-    clean_target = str(target).lower().strip()
-    if clean_target not in VALID_TARGETS:
+    clean_target, target_err = _normalize_target(target)
+    if target_err:
+        return {"error": target_err}
+    if clean_target is None:
         clean_target = "mammouth_web"
     if clean_target == "powershell" and not _shell_module_enabled():
         return {"error": "Target 'powershell' requires the 'shell_processes' module to be enabled in the Defroster cockpit."}
@@ -309,10 +335,12 @@ def scheduler_update_task(
         params.append(max(0, int(repeat_count)))
 
     if target is not None:
-        clean_target = str(target).lower().strip()
+        clean_target, target_err = _normalize_target(target)
+        if target_err:
+            return {"error": target_err}
         if clean_target == "powershell" and not _shell_module_enabled():
             return {"error": "Target 'powershell' requires the 'shell_processes' module to be enabled in the Defroster cockpit."}
-        if clean_target in VALID_TARGETS:
+        if clean_target:
             updates.append("target = ?")
             params.append(clean_target)
 
@@ -474,6 +502,15 @@ class TaskSchedulerEngine:
         self._handlers[target] = handler
         logger.info("Registered handler for target '%s'", target)
 
+    def get_handler(self, target: Any) -> Callable[[dict[str, Any]], Any] | None:
+        """Exact handler for a target, else the base handler for 'base:<suffix>' targets (e.g. 'agent_web:<id>')."""
+        key = str(target or "")
+        if key in self._handlers:
+            return self._handlers[key]
+        if ":" in key:
+            return self._handlers.get(key.split(":", 1)[0])
+        return None
+
     def register_listener(self, callback: Callable[[], None]):
         """Register a callback notified on task additions, updates, or triggers."""
         if callback not in self._listeners:
@@ -593,9 +630,10 @@ class TaskSchedulerEngine:
             started_at = datetime.now().isoformat()
             res_str = "Dispatched"
             try:
-                if target in self._handlers:
+                handler = self.get_handler(target)
+                if handler is not None:
                     logger.info("Dispatching task #%d '%s' to handler '%s'", task_id, task.get("name"), target)
-                    handler_res = self._handlers[target](task)
+                    handler_res = handler(task)
                     res_str = str(handler_res) if handler_res is not None else "Success"
                     logger.info("Handler '%s' returned: %s", target, res_str[:200])
                 else:
@@ -691,8 +729,9 @@ def scheduler_test_run(task_id: int, dry_run: bool = False) -> dict[str, Any]:
     t0 = time.perf_counter()
     started_at = datetime.now().isoformat()
     try:
-        if target in engine._handlers:
-            handler_res = engine._handlers[target](task)
+        handler = engine.get_handler(target)
+        if handler is not None:
+            handler_res = handler(task)
             res_str = str(handler_res) if handler_res is not None else "Success"
         else:
             res_str = f"Default trigger ({target})"

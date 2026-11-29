@@ -106,6 +106,9 @@
     },
     "claude_code": {
       "enabled": true
+    },
+    "tab_control": {
+      "enabled": false
     }
   },
   "browser_agent": {
@@ -134,6 +137,7 @@
     "mammouth_enabled": true,
     "start_page": "https://mammouth.ai",
     "default_chat_tab": "chatgpt",
+    "startup_tab": "agent_hub",
     "auto_open_on_server_start": true,
     "user_data_dir": "./data/browser_profile",
     "quota_sidebar_enabled": true,
@@ -155,5 +159,10 @@
     "start_page": "https://gemini.google.com/devmode?hl=en",
     "language": "en-US",
     "user_data_dir": "./data/gemini_browser_profile"
+  },
+  "agent_hub": {
+    "enabled": false,
+    "active": "",
+    "agents": []
   }
 }
