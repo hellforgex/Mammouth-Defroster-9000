@@ -20,8 +20,10 @@ else:
 
 DEFAULT_CLAUDE_CONFIG_FILE = Path.home() / ".claude.json"
 DEFAULT_MCP_CONFIG_FILENAME = ".mcp.json"
-DEFROSTER_TOKEN_ENV = "MAMMOUTH_DEFROSTER_TOKEN"
-SERVER_NAME = "mammouth-defroster-9000"
+DEFROSTER_TOKEN_ENV = "DEFROSTR_TOKEN"
+LEGACY_DEFROSTER_TOKEN_ENV = "MAMMOUTH_DEFROSTER_TOKEN"
+SERVER_NAME = "defrostr"
+LEGACY_SERVER_NAMES = ("mammouth-defroster-9000", "MammouthDefroster9000")
 TUNNEL_INFO_FILE = BASE_DIR / "data" / "tunnel_info.json"
 
 
@@ -106,6 +108,9 @@ def _merge_claude_mcp_entry(config_file: Path, entry: dict[str, Any], server_nam
     if not isinstance(config_data.get("mcpServers"), dict):
         config_data["mcpServers"] = {}
     
+    if server_name == SERVER_NAME:
+        for legacy_name in LEGACY_SERVER_NAMES:
+            config_data["mcpServers"].pop(legacy_name, None)
     config_data["mcpServers"][server_name] = entry
 
     config_file.parent.mkdir(parents=True, exist_ok=True)
@@ -367,7 +372,12 @@ def get_claude_code_status(workspace_path: str | None = None) -> dict[str, Any]:
             clean_text = _strip_jsonc(raw_text)
             data = json.loads(clean_text)
             servers = data.get("mcpServers", {})
-            entry = servers.get(SERVER_NAME) or servers.get("MammouthDefroster9000")
+            entry = servers.get(SERVER_NAME)
+            if not isinstance(entry, dict):
+                for legacy_name in LEGACY_SERVER_NAMES:
+                    if isinstance(servers.get(legacy_name), dict):
+                        entry = servers.get(legacy_name)
+                        break
             if entry and isinstance(entry, dict):
                 ws_synced = True
                 configured_url = entry.get("url", "")
@@ -391,7 +401,7 @@ def get_claude_code_status(workspace_path: str | None = None) -> dict[str, Any]:
             raw_text = DEFAULT_CLAUDE_CONFIG_FILE.read_text(encoding="utf-8-sig")
             data = json.loads(_strip_jsonc(raw_text))
             servers = data.get("mcpServers", {})
-            if SERVER_NAME in servers or "MammouthDefroster9000" in servers:
+            if SERVER_NAME in servers or any(legacy_name in servers for legacy_name in LEGACY_SERVER_NAMES):
                 global_synced = True
         except Exception:
             pass
@@ -414,19 +424,24 @@ def get_claude_code_status(workspace_path: str | None = None) -> dict[str, Any]:
 
 
 def update_workspace_claude_md(workspace_path: Path) -> bool:
-    """Ensure workspace contains instructions for Claude Code on how to use Mammouth Defroster 9000."""
+    """Ensure workspace contains instructions for Claude Code on how to use Defrostr."""
     try:
         claude_md = workspace_path / "CLAUDE.md"
-        header_tag = "## Mammouth Defroster 9000 (MCP Tools)"
+        header_tag = "## Defrostr (MCP Tools)"
         snippet = (
             f"\n{header_tag}\n"
-            "- Connected via `.mcp.json` (`mammouth-defroster-9000`)\n"
+            f"- Connected via `.mcp.json` (`{SERVER_NAME}`)\n"
             "- Tools: workspace file editing, command execution, browser automation, desktop vision, long-term memory, system diagnostics\n"
             "- Core Router: Use `defroster_catalog` to discover tools or switch profiles (e.g. `defroster_catalog(switch_profile='all')`)\n"
         )
         if claude_md.is_file():
             content = claude_md.read_text(encoding="utf-8")
-            if "Mammouth Defroster" not in content and "mammouth-defroster" not in content:
+            if (
+                "Defrostr" not in content
+                and "defrostr" not in content
+                and "Mammouth Defroster" not in content
+                and "mammouth-defroster" not in content
+            ):
                 claude_md.write_text(content.rstrip() + "\n" + snippet, encoding="utf-8")
                 return True
         else:
@@ -447,7 +462,7 @@ def sync_claude_code_mcp(
     update_claude_md: bool = True,
     use_oauth: bool = False
 ) -> dict[str, Any]:
-    """Write/merge Mammouth Defroster 9000 MCP server entry into Claude Code configurations (.mcp.json and ~/.claude.json).
+    """Write/merge Defrostr MCP server entry into Claude Code configurations (.mcp.json and ~/.claude.json).
     
     When target_cloud=True (recommended for Claude Code Cloud Sessions):
     - Prioritizes public tunnel URL (Cloudflare Tunnel, Tailscale Funnel, Serveo, ngrok, Custom Domain).
@@ -508,7 +523,7 @@ def sync_claude_code_mcp(
 
     # 5. Build MCP entries
     # In .mcp.json, Claude Code uses type: "http" for Streamable HTTP remote endpoints
-    auth_header_val = f"Bearer {api_token}" if not use_env_var else "Bearer ${MAMMOUTH_DEFROSTER_TOKEN}"
+    auth_header_val = f"Bearer {api_token}" if not use_env_var else f"Bearer ${{{DEFROSTER_TOKEN_ENV}}}"
     
     workspace_entry: dict[str, Any] = {
         "type": "http",
@@ -561,7 +576,7 @@ def sync_claude_code_mcp(
             "Notice: Configured server URL is local (127.0.0.1 or HTTP). "
             "Claude Code Cloud Sessions run in Anthropic's cloud and require a public HTTPS tunnel "
             "(e.g. Tailscale Funnel, Cloudflare Tunnel, Serveo, or ngrok). "
-            "Please start a public tunnel in the Dashboard to make Defroster reachable in the cloud."
+            "Please start a public tunnel in the Dashboard to make Defrostr reachable in the cloud."
         )
     if target_cloud and not use_oauth and not use_env_var and api_token:
         warning_list.append(
@@ -665,6 +680,7 @@ def launch_claude_terminal(
         token = load_config().get("server", {}).get("api_token", "")
         if token:
             child_env[DEFROSTER_TOKEN_ENV] = token
+            child_env[LEGACY_DEFROSTER_TOKEN_ENV] = token
     except Exception:
         pass
 
@@ -822,6 +838,7 @@ def run_claude_task(
         token = load_config().get("server", {}).get("api_token", "")
         if token:
             child_env[DEFROSTER_TOKEN_ENV] = token
+            child_env[LEGACY_DEFROSTER_TOKEN_ENV] = token
     except Exception:
         pass
 

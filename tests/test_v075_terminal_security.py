@@ -199,7 +199,7 @@ class TestV075ClaudeCodeSecurity(unittest.TestCase):
             self.assertIn("control characters", res["error"])
 
     def test_sync_claude_code_mcp_defaults_to_env_var_both_workspace_and_global(self):
-        """Fix 6: Default sync_claude_code_mcp uses Bearer ${MAMMOUTH_DEFROSTER_TOKEN}
+        """Fix 6: Default sync_claude_code_mcp uses Bearer ${DEFROSTR_TOKEN}
 
         for both workspace .mcp.json and global ~/.claude.json to prevent plaintext token leaks.
         """
@@ -223,13 +223,13 @@ class TestV075ClaudeCodeSecurity(unittest.TestCase):
             # Workspace .mcp.json must use environment variable placeholder, NOT plaintext token
             ws_data = json.loads(ws_mcp.read_text(encoding="utf-8"))
             ws_headers = ws_data["mcpServers"][SERVER_NAME]["headers"]
-            self.assertEqual(ws_headers["Authorization"], "Bearer ${MAMMOUTH_DEFROSTER_TOKEN}")
+            self.assertEqual(ws_headers["Authorization"], "Bearer ${DEFROSTR_TOKEN}")
             self.assertNotIn("mc_secret_1234567890abcdef", ws_mcp.read_text(encoding="utf-8"))
 
             # Global ~/.claude.json must ALSO use environment variable placeholder, NOT plaintext token
             global_data = json.loads(fake_global.read_text(encoding="utf-8"))
             global_headers = global_data["mcpServers"][SERVER_NAME]["headers"]
-            self.assertEqual(global_headers["Authorization"], "Bearer ${MAMMOUTH_DEFROSTER_TOKEN}")
+            self.assertEqual(global_headers["Authorization"], "Bearer ${DEFROSTR_TOKEN}")
             self.assertNotIn("mc_secret_1234567890abcdef", fake_global.read_text(encoding="utf-8"))
 
     def test_sync_claude_code_mcp_explicit_token_mode_opt_out(self):

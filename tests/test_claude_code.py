@@ -68,13 +68,13 @@ class TestClaudeCodeModule(unittest.TestCase):
             "url": "https://my-tunnel.example.com/mcp",
             "headers": {"Authorization": "Bearer test-tok"}
         }
-        _merge_claude_mcp_entry(mcp_file, entry, server_name="mammouth-defroster-9000")
+        _merge_claude_mcp_entry(mcp_file, entry, server_name="defrostr")
         self.assertTrue(mcp_file.is_file())
 
         data = json.loads(mcp_file.read_text(encoding="utf-8"))
         self.assertIn("mcpServers", data)
-        self.assertEqual(data["mcpServers"]["mammouth-defroster-9000"]["type"], "http")
-        self.assertEqual(data["mcpServers"]["mammouth-defroster-9000"]["url"], "https://my-tunnel.example.com/mcp")
+        self.assertEqual(data["mcpServers"]["defrostr"]["type"], "http")
+        self.assertEqual(data["mcpServers"]["defrostr"]["url"], "https://my-tunnel.example.com/mcp")
 
     def test_merge_claude_mcp_entry_preserves_existing_servers_and_creates_backup(self):
         mcp_file = self.workspace_dir / ".mcp.json"
@@ -94,7 +94,7 @@ class TestClaudeCodeModule(unittest.TestCase):
             "url": "https://custom.tailscale.net/mcp",
             "headers": {"Authorization": "Bearer mc_secret"}
         }
-        _merge_claude_mcp_entry(mcp_file, new_entry, server_name="mammouth-defroster-9000")
+        _merge_claude_mcp_entry(mcp_file, new_entry, server_name="defrostr")
 
         # Verify backup was created
         backup_file = self.workspace_dir / ".mcp.json.bak"
@@ -104,9 +104,9 @@ class TestClaudeCodeModule(unittest.TestCase):
         # Verify merged content has both servers
         data = json.loads(mcp_file.read_text(encoding="utf-8"))
         self.assertIn("sqlite", data["mcpServers"])
-        self.assertIn("mammouth-defroster-9000", data["mcpServers"])
+        self.assertIn("defrostr", data["mcpServers"])
         self.assertEqual(data["mcpServers"]["sqlite"]["command"], "uvx")
-        self.assertEqual(data["mcpServers"]["mammouth-defroster-9000"]["url"], "https://custom.tailscale.net/mcp")
+        self.assertEqual(data["mcpServers"]["defrostr"]["url"], "https://custom.tailscale.net/mcp")
 
     def test_tailscale_public_domain_detection(self):
         fake_status_json = json.dumps({
@@ -176,10 +176,10 @@ class TestClaudeCodeModule(unittest.TestCase):
         self.assertEqual(res["auth_mode"], "env_var")
 
         data = json.loads(ws_mcp.read_text(encoding="utf-8"))
-        entry = data["mcpServers"]["mammouth-defroster-9000"]
+        entry = data["mcpServers"]["defrostr"]
         self.assertEqual(entry["type"], "http")
         self.assertEqual(entry["url"], "https://cloud-tunnel.mammouth.ai/mcp")
-        self.assertEqual(entry["headers"]["Authorization"], "Bearer ${MAMMOUTH_DEFROSTER_TOKEN}")
+        self.assertEqual(entry["headers"]["Authorization"], "Bearer ${DEFROSTR_TOKEN}")
 
     def test_sync_claude_code_mcp_explicit_token_mode(self):
         ws_mcp = self.workspace_dir / ".mcp.json"
@@ -198,7 +198,7 @@ class TestClaudeCodeModule(unittest.TestCase):
         self.assertEqual(res["auth_mode"], "token")
 
         data = json.loads(ws_mcp.read_text(encoding="utf-8"))
-        entry = data["mcpServers"]["mammouth-defroster-9000"]
+        entry = data["mcpServers"]["defrostr"]
         self.assertEqual(entry["type"], "http")
         self.assertEqual(entry["url"], "https://cloud-tunnel.mammouth.ai/mcp")
         self.assertEqual(entry["headers"]["Authorization"], "Bearer mc_live_12345")
@@ -217,8 +217,8 @@ class TestClaudeCodeModule(unittest.TestCase):
         self.assertEqual(res["auth_mode"], "env_var")
 
         data = json.loads(ws_mcp.read_text(encoding="utf-8"))
-        entry = data["mcpServers"]["mammouth-defroster-9000"]
-        self.assertEqual(entry["headers"]["Authorization"], "Bearer ${MAMMOUTH_DEFROSTER_TOKEN}")
+        entry = data["mcpServers"]["defrostr"]
+        self.assertEqual(entry["headers"]["Authorization"], "Bearer ${DEFROSTR_TOKEN}")
 
     def test_get_claude_code_status(self):
         ws_mcp = self.workspace_dir / ".mcp.json"
@@ -307,7 +307,7 @@ class TestClaudeCodeModule(unittest.TestCase):
         data = json.loads(claude_file.read_text(encoding="utf-8"))
         self.assertNotIn("$schema", data)
         self.assertEqual(data["theme"], "dark")
-        self.assertIn("mammouth-defroster-9000", data["mcpServers"])
+        self.assertIn("defrostr", data["mcpServers"])
 
     def test_sync_claude_code_mcp_global_uses_local_url(self):
         # When syncing for cloud sessions, global config should still use local URL so local sessions work when tunnel is off
@@ -323,14 +323,14 @@ class TestClaudeCodeModule(unittest.TestCase):
             )
             self.assertTrue(res["success"])
             global_data = json.loads(fake_global.read_text(encoding="utf-8"))
-            global_url = global_data["mcpServers"]["mammouth-defroster-9000"]["url"]
+            global_url = global_data["mcpServers"]["defrostr"]["url"]
             self.assertNotIn("trycloudflare", global_url)
             self.assertIn("127.0.0.1", global_url)
 
             # Also verify CLAUDE.md was created in workspace
             claude_md = self.workspace_dir / "CLAUDE.md"
             self.assertTrue(claude_md.is_file())
-            self.assertIn("Mammouth Defroster 9000", claude_md.read_text(encoding="utf-8"))
+            self.assertIn("Defrostr", claude_md.read_text(encoding="utf-8"))
 
     def test_get_claude_executable_dynamic_npm_prefix(self):
         fake_bin_dir = Path(self.test_dir) / "custom_node"

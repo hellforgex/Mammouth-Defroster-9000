@@ -1,5 +1,4 @@
 @echo off
-title Mammouth Defroster 9000 Cockpit
+title Defrostr Cockpit
 cd /d "%~dp0"
-start "" MammouthDefroster9000.exe
-
+start "" Defrostr.exe

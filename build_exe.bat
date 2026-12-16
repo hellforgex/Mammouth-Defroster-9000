@@ -1,9 +1,9 @@
 @echo off
-title Build Mammouth Defroster 9000 EXE
+title Build Defrostr EXE
 cd /d "%~dp0"
 
 echo =======================================================
-echo     BUILDING MAMMOUTH DEFROSTER 9000 STANDALONE EXE
+echo     BUILDING DEFROSTR STANDALONE EXE
 echo =======================================================
 echo.
 
@@ -13,7 +13,7 @@ if %ERRORLEVEL% equ 0 (
     uv pip install -r requirements.txt
     echo.
     echo [2/3] Running PyInstaller...
-    uv run pyinstaller --noconfirm --onedir --windowed --name "MammouthDefroster9000" ^
+    uv run pyinstaller --noconfirm --onedir --windowed --name "Defrostr" ^
         --icon "assets\icon.ico" ^
         --add-data "assets;assets" ^
         --add-data "modules;modules" ^
@@ -39,7 +39,7 @@ if %ERRORLEVEL% equ 0 (
     pip install -r requirements.txt
     echo.
     echo [2/3] Running PyInstaller...
-    pyinstaller --noconfirm --onedir --windowed --name "MammouthDefroster9000" ^
+    pyinstaller --noconfirm --onedir --windowed --name "Defrostr" ^
         --icon "assets\icon.ico" ^
         --add-data "assets;assets" ^
         --add-data "modules;modules" ^
@@ -64,20 +64,20 @@ if %ERRORLEVEL% equ 0 (
 
 echo.
 echo [3/3] Copying runtime templates to distribution...
-if exist "dist\MammouthDefroster9000" (
-    if not exist "dist\MammouthDefroster9000\assets" mkdir "dist\MammouthDefroster9000\assets"
-    copy /y "assets\*" "dist\MammouthDefroster9000\assets\" >nul 2>nul
-    copy /y "config.example.json" "dist\MammouthDefroster9000\" >nul 2>nul
-    copy /y "hosts.example.json" "dist\MammouthDefroster9000\" >nul 2>nul
-    copy /y "README.md" "dist\MammouthDefroster9000\" >nul 2>nul
-    copy /y "LICENSE" "dist\MammouthDefroster9000\" >nul 2>nul
+if exist "dist\Defrostr" (
+    if not exist "dist\Defrostr\assets" mkdir "dist\Defrostr\assets"
+    xcopy "assets" "dist\Defrostr\assets" /E /I /Y >nul 2>nul
+    copy /y "config.example.json" "dist\Defrostr\" >nul 2>nul
+    copy /y "hosts.example.json" "dist\Defrostr\" >nul 2>nul
+    copy /y "README.md" "dist\Defrostr\" >nul 2>nul
+    copy /y "LICENSE" "dist\Defrostr\" >nul 2>nul
 )
 
 echo.
 echo =======================================================
-if exist "dist\MammouthDefroster9000\MammouthDefroster9000.exe" (
+if exist "dist\Defrostr\Defrostr.exe" (
     echo BUILD SUCCESSFUL!
-    echo Standalone application located in: dist\MammouthDefroster9000\
+    echo Standalone application located in: dist\Defrostr\
 ) else (
     echo BUILD FAILED. Check console output above.
 )

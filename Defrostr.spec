@@ -3,7 +3,7 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = [('assets', 'assets'), ('modules', 'modules'), ('config.example.json', '.'), ('hosts.example.json', '.')]
 binaries = []
-hiddenimports = ['server', 'config', 'pystray', 'clr', 'pyperclip', 'modules.desktop_input', 'modules.google_drive', 'modules.embedded_browser', 'modules.updater', 'modules.mammouth_code', 'modules.claude_code', 'modules.task_scheduler', 'modules.browser_agent', 'modules.workspace_indexer', 'modules.smart_clipboard', 'modules.agent_hub', 'modules.tab_control']
+hiddenimports = ['server', 'config', 'result_diet', 'pystray', 'clr', 'pyperclip', 'modules.desktop_input', 'modules.google_drive', 'modules.embedded_browser', 'modules.updater', 'modules.mammouth_code', 'modules.claude_code', 'modules.qwen_integration', 'modules.cockpit_bridge', 'modules.modern_cockpit', 'modules.task_scheduler', 'modules.browser_agent', 'modules.workspace_indexer', 'modules.smart_clipboard', 'modules.agent_hub', 'modules.tab_control', 'modules.unreal_viewport']
 tmp_ret = collect_all('customtkinter')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('PIL')
@@ -66,7 +66,7 @@ exe_gui = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='MammouthDefroster9000',
+    name='Defrostr',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -85,7 +85,7 @@ exe_server = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='MammouthDefroster9000-server',
+    name='Defrostr-server',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -107,5 +107,5 @@ coll = COLLECT(
     strip=False,
     upx=True,
     upx_exclude=[],
-    name='MammouthDefroster9000',
+    name='Defrostr',
 )

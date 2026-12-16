@@ -109,17 +109,17 @@ def _fake_popen(lines, block=False, record=None):
 class TestAgentHubV092(unittest.TestCase):
 
     def test_version_alignment_v092(self):
-        self.assertEqual(gui.APP_VERSION, "v0.9.3")
-        self.assertIn("Defrostr (v0.9.3)", server.mcp.instructions or "")
-        self.assertIn('version = "0.9.3"', (SRC_DIR / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(gui.APP_VERSION, "v0.9.7")
+        self.assertIn("Defrostr (v0.9.7)", server.mcp.instructions or "")
+        self.assertIn('version = "0.9.7"', (SRC_DIR / "pyproject.toml").read_text(encoding="utf-8"))
         build_bat = (SRC_DIR / "build.bat").read_text(encoding="utf-8")
-        self.assertIn("MammouthDefroster9000-v0.9.3-windows-x64.zip", build_bat)
-        self.assertIn("MammouthDefroster9000-v0.9.3", build_bat)
+        self.assertIn("Defrostr-v0.9.7-windows-x64.zip", build_bat)
+        self.assertIn("Defrostr-v0.9.7", build_bat)
         changelog = (SRC_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertLess(changelog.index("## [0.9.2]"), changelog.index("## [0.9.1]"))
         self.assertTrue((SRC_DIR / "RELEASE_BODY_v0.9.2.md").exists())
 
-    def test_config_defaults_ship_hidden_hub_without_agents(self):
+    def test_config_defaults_ship_disabled_hub_without_agents(self):
         self.assertEqual(config.DEFAULT_CONFIG["agent_hub"], {"enabled": False, "active": "", "agents": []})
         self.assertIn("agent_hub", config._MERGED_SECTIONS)
         ex = json.loads((SRC_DIR / "config.example.json").read_text(encoding="utf-8"))
@@ -475,7 +475,7 @@ class TestAgentHubV092(unittest.TestCase):
                 app._save_settings()
             self.assertFalse(app.config_data["agent_hub"]["enabled"])
             self.assertNotIn("Agent Hub", app.opt_default_chat_tab.cget("values"))
-            self.assertEqual(app._nav_buttons[hub_key].winfo_manager(), "")
+            self.assertEqual(app._nav_buttons[hub_key].winfo_manager(), "pack")
         finally:
             app.destroy()
 

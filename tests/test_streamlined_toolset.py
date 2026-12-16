@@ -1,4 +1,4 @@
-"""Regression & parity tests for the streamlined 48-tool MCP architecture."""
+"""Regression & parity tests for the streamlined 49-tool MCP architecture."""
 
 import asyncio
 import copy
@@ -44,18 +44,18 @@ def _all_enabled_config(profile: str = "all") -> dict:
 
 
 class TestStreamlinedToolset(unittest.TestCase):
-    """Verify 48 canonical MCP tools, token reductions, legacy aliases, and security gates."""
+    """Verify 49 canonical MCP tools, token reductions, legacy aliases, and security gates."""
 
     def test_exact_48_canonical_tools_and_title_stripping(self):
-        """All 17 modules enabled yields exactly 48 tools with zero schema title bloat."""
+        """All 18 modules enabled yields exactly 49 tools with zero schema title bloat."""
         cfg = _all_enabled_config("all")
         with patch("server.load_config", return_value=cfg):
             server.register_active_tools()
 
         counts_by_mod, total = server.get_streamlined_tool_counts()
-        self.assertEqual(len(counts_by_mod), 17)
-        self.assertEqual(total, 48)
-        self.assertEqual(len(server._registered_tool_names), 48)
+        self.assertEqual(len(counts_by_mod), 18)
+        self.assertEqual(total, 49)
+        self.assertEqual(len(server._registered_tool_names), 49)
 
         async def _check():
             with patch("server.load_config", return_value=cfg):
@@ -70,22 +70,22 @@ class TestStreamlinedToolset(unittest.TestCase):
                     for prop in schema.get("properties", {}).values():
                         self.assertNotIn("title", prop)
                     wire.append(d)
-                self.assertEqual(len(wire), 48)
+                self.assertEqual(len(wire), 49)
                 wire_tokens = len(json.dumps(wire, ensure_ascii=False)) // 4
-                print(f"[schema budget] all 48 tools: ~{wire_tokens} tokens")
+                print(f"[schema budget] all 49 tools: ~{wire_tokens} tokens")
                 # Verify substantial reduction from pre-streamlining ~16,189 tokens
                 self.assertLess(wire_tokens, 9200)
 
         asyncio.run(_check())
 
     def test_catalog_overview_and_three_tier_metrics(self):
-        """Catalog overview remains compact and accounts for all 17 module categories (45 module tools)."""
+        """Catalog overview remains compact and accounts for all 18 module categories (46 module tools)."""
         cfg = _all_enabled_config("mammouth_safe")
         with patch("server.load_config", return_value=cfg):
             overview = server.defroster_catalog()
             self.assertEqual(overview["status"], "success")
-            self.assertEqual(len(overview["categories"]), 17)
-            self.assertEqual(overview["tool_inventory_metrics"]["total_catalog_suite"], 45)
+            self.assertEqual(len(overview["categories"]), 18)
+            self.assertEqual(overview["tool_inventory_metrics"]["total_catalog_suite"], 46)
             self.assertLess(len(json.dumps(overview)), 5500)
 
     def test_legacy_aliases_respect_profile_and_module_gates(self):

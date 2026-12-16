@@ -1,9 +1,9 @@
 @echo off
-title Mammouth Defroster 9000
+title Defrostr
 cd /d "%~dp0"
 
 echo =======================================================
-echo          STARTING MAMMOUTH AI MCP SERVER
+echo             STARTING DEFROSTR MCP SERVER
 echo =======================================================
 echo.
 
@@ -25,10 +25,10 @@ echo [2/2] Launching FastMCP Server...
 echo Server is running! Press Ctrl+C in this window to stop.
 echo -------------------------------------------------------
 
-if exist "MammouthDefroster9000-server.exe" (
-    MammouthDefroster9000-server.exe
-) else if exist "MammouthDefroster9000.exe" (
-    MammouthDefroster9000.exe --server-only
+if exist "Defrostr-server.exe" (
+    Defrostr-server.exe
+) else if exist "Defrostr.exe" (
+    Defrostr.exe --server-only
 ) else (
     uv run server.py
 )

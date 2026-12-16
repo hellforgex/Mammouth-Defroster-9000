@@ -13,7 +13,7 @@ import server
 def test_newly_enabled_shell_is_registered_once(monkeypatch):
     registered = []
     class FakeMCP:
-        def tool(self, name=None):
+        def tool(self, name=None, **kwargs):
             def decorate(fn):
                 registered.append(name or fn.__name__)
                 return fn

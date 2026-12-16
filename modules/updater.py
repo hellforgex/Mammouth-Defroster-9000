@@ -1,5 +1,5 @@
 """
-Mammouth Defroster 9000 - Auto-Updater Module
+Defrostr - Auto-Updater Module
 Checks GitHub Releases for updates, verifies SHA256 checksums, and performs
 clean Windows process handoff via detached update runner.
 """
@@ -35,11 +35,11 @@ RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
 
 def check_for_update(current_version: str) -> dict[str, Any] | None:
-    """Check GitHub Releases for newer version of Mammouth Defroster 9000."""
+    """Check GitHub Releases for newer version of Defrostr."""
     try:
         headers = {
             "Accept": "application/vnd.github+json",
-            "User-Agent": f"MammouthDefroster9000-Updater/{current_version}"
+            "User-Agent": f"Defrostr-Updater/{current_version}"
         }
         with httpx.Client(timeout=10.0, follow_redirects=True) as client:
             resp = client.get(RELEASES_API_URL, headers=headers)
@@ -103,7 +103,7 @@ def download_and_verify_update(
     Returns (True, downloaded_zip_path) or (False, error_message).
     """
     try:
-        update_dir = os.path.join(tempfile.gettempdir(), "MammouthDefroster9000_Update")
+        update_dir = os.path.join(tempfile.gettempdir(), "Defrostr_Update")
         os.makedirs(update_dir, exist_ok=True)
         zip_path = os.path.join(update_dir, update_info.get("zip_name", "update.zip"))
 
@@ -195,13 +195,13 @@ def apply_update_and_restart(zip_path: str, target_dir: str, current_pid: int) -
 
         script_content = """@echo off
 setlocal EnableDelayedExpansion
-title Mammouth Defroster 9000 - In-App Updater
+title Defrostr - In-App Updater
 echo ============================================================
-echo   Mammouth Defroster 9000 - In-App Update Engine
+echo   Defrostr - In-App Update Engine
 echo ============================================================
 echo.
 
-set LOG_FILE=%TEMP%\\MammouthDefroster9000_Update\\updater.log
+set LOG_FILE=%TEMP%\\Defrostr_Update\\updater.log
 echo [%DATE% %TIME%] Update started. Target: %~2, Zip: %~3 > "%LOG_FILE%"
 
 echo [1/4] Waiting for Cockpit process (PID %1) to exit...
@@ -209,6 +209,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$p = Get-Process -Id %1 
 timeout /t 2 /nobreak >nul
 
 :: Terminate any lingering server process or child tasks in target directory
+taskkill /f /im Defrostr-server.exe >nul 2>&1
 taskkill /f /im MammouthDefroster9000-server.exe >nul 2>&1
 
 echo [2/4] Extracting update package...
@@ -231,9 +232,13 @@ if %ERRORLEVEL% GTR 7 (
     exit /b %ERRORLEVEL%
 )
 
-echo Launching updated Mammouth Defroster 9000...
+echo Launching updated Defrostr...
 cd /d "%~2"
-start "" /D "%~2" "%~2\\MammouthDefroster9000.exe"
+if exist "%~2\\Defrostr.exe" (
+    start "" /D "%~2" "%~2\\Defrostr.exe"
+) else (
+    start "" /D "%~2" "%~2\\MammouthDefroster9000.exe"
+)
 
 echo Cleaning up temporary update files and reclaiming disk space...
 rmdir /s /q "%STAGING_DIR%" >nul 2>&1

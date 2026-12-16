@@ -47,7 +47,7 @@ from modules.mammouth_code import launch_mammouth_terminal
 from modules.screen_capture import screen_capture
 
 
-class DefrosterTrayApp:
+class DefrostrTrayApp:
     def __init__(self):
         self.port = int(os.environ.get("PORT", 8742))
         self.host = os.environ.get("HOST", "127.0.0.1")
@@ -94,8 +94,8 @@ class DefrosterTrayApp:
                         return img.copy()
                 except Exception:
                     pass
-        # Fallback: Generate a nice neon cyan/fire mammoth circle
-        img = PILImage.new("RGBA", (64, 64), color=(18, 18, 24, 255))
+        # Fallback: Generate a dark OLED Cryo-Ember square icon
+        img = PILImage.new("RGBA", (64, 64), color=(0, 0, 0, 255))
         return img
 
     def start_server_thread(self):
@@ -235,6 +235,9 @@ class DefrosterTrayApp:
         self.icon.run()
 
 
+DefrosterTrayApp = DefrostrTrayApp
+
+
 if __name__ == "__main__":
-    app_tray = DefrosterTrayApp()
+    app_tray = DefrostrTrayApp()
     app_tray.run()

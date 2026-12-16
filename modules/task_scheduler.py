@@ -1,5 +1,5 @@
 """
-Mammouth Defroster 9000 - Automated Task Scheduler & Triggers Module
+Defrostr - Automated Task Scheduler & Triggers Module
 Provides persistent scheduling, recurring intervals, and automated trigger
 capabilities for Mammouth AI Web chat, Mammouth Code CLI, and desktop commands.
 """
@@ -233,7 +233,7 @@ def scheduler_create_task(
     if clean_target is None:
         clean_target = "mammouth_web"
     if clean_target == "powershell" and not _shell_module_enabled():
-        return {"error": "Target 'powershell' requires the 'shell_processes' module to be enabled in the Defroster cockpit."}
+        return {"error": "Target 'powershell' requires the 'shell_processes' module to be enabled in the Defrostr cockpit."}
 
     now_dt = datetime.now()
     now_str = now_dt.isoformat()
@@ -339,7 +339,7 @@ def scheduler_update_task(
         if target_err:
             return {"error": target_err}
         if clean_target == "powershell" and not _shell_module_enabled():
-            return {"error": "Target 'powershell' requires the 'shell_processes' module to be enabled in the Defroster cockpit."}
+            return {"error": "Target 'powershell' requires the 'shell_processes' module to be enabled in the Defrostr cockpit."}
         if clean_target:
             updates.append("target = ?")
             params.append(clean_target)
@@ -878,28 +878,51 @@ def register_default_handlers(engine: TaskSchedulerEngine | None = None, overwri
             eng.register_handler(tgt, fn)
 
 
+def _summarize_task(task: dict[str, Any]) -> dict[str, Any]:
+    """Compact list row (v0.9.6): enough to pick a task id; the full record comes from action='get'."""
+    row: dict[str, Any] = {
+        "id": task.get("id"),
+        "name": str(task.get("name") or "")[:28],
+        "target": task.get("target"),
+        "next_run": str(task.get("next_run") or "")[:16],
+    }
+    # 'status' is only listed when it is not the normal 'active' state; counters only when non-zero
+    if task.get("status") and task.get("status") != "active":
+        row["status"] = task["status"]
+    if task.get("runs_done"):
+        row["runs_done"] = task["runs_done"]
+    if task.get("repeat_count"):
+        row["repeat_count"] = task["repeat_count"]
+    return row
+
+
 def task_schedule_manage(
-    action: Literal["list", "presets", "pause", "resume", "trigger", "stop", "test_run", "dry_run", "history", "delete"] = "list",
+    action: Literal["list", "get", "presets", "pause", "resume", "trigger", "stop", "test_run", "dry_run", "history", "delete"] = "list",
     task_id: int | None = None,
     status: str | None = None,
-    limit: int = 20
+    limit: int = 10,
+    full: bool = False
 ) -> dict[str, Any] | list[dict[str, Any]] | str:
     """List, inspect presets/history, control, test, or delete scheduled tasks.
 
     Args:
-        action: 'list', 'presets', 'pause', 'resume', 'trigger', 'stop', 'test_run', 'dry_run', 'history', or 'delete'.
+        action: 'list' (compact rows), 'get' (one full record), 'presets', 'pause', 'resume', 'trigger', 'stop', 'test_run', 'dry_run', 'history', or 'delete'.
         task_id: Scheduled task ID (required for all actions except 'list' and 'presets').
         status: Optional status filter for 'list' ('active', 'paused', 'completed', 'stopped').
-        limit: Max history entries when action='history' (default 20).
+        limit: Max history entries when action='history' (default 10).
+        full: With action='list', return complete task records instead of compact rows (no 'status' key = active).
     """
     act = str(action or "list").strip().lower()
     if act == "list":
-        return scheduler_list_tasks(status=status)
+        tasks = scheduler_list_tasks(status=status)
+        return tasks if full else [_summarize_task(t) for t in tasks]
     if act == "presets":
         return scheduler_get_presets()
     if task_id is None:
         return {"error": f"Parameter 'task_id' is required for action='{action}'."}
     tid = int(task_id)
+    if act in ("get", "inspect"):
+        return scheduler_get_task(tid)
     if act == "pause":
         return scheduler_pause_task(tid)
     if act == "resume":

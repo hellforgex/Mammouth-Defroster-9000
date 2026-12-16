@@ -1,4 +1,4 @@
-# Mammouth Defroster 9000 - Server Startup Script
+# Defrostr - Server Startup Script
 $cfgPath = Join-Path $PSScriptRoot "config.json"
 $autoTunnel = $false
 $tunnelMode = "Tailscale Funnel"
@@ -37,5 +37,5 @@ if ($autoTunnel -and ($tunnelMode -eq "Tailscale Funnel")) {
     Write-Host "[NETWORK] Public exposure tunnel is inactive by default (auto_tunnel=false). Binding locally to port $port." -ForegroundColor Gray
 }
 
-Write-Host "Starting Mammouth Defroster 9000 Server on port $port..." -ForegroundColor Green
+Write-Host "Starting Defrostr Server on port $port..." -ForegroundColor Green
 uv run server.py

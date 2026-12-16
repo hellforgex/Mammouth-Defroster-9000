@@ -155,7 +155,9 @@ def test_unadvertised_tool_execution():
         # Calling gdrive_manage directly via FastMCP call_tool
         res = await mcp.call_tool("gdrive_manage", {"action": "status"})
         assert res is not None
-        assert isinstance(res.structured_content, dict)
+        # v0.9.6: the JSON goes out once, as text content (structuredContent is opt-in via server.structured_content)
+        import json as _json
+        assert isinstance(_json.loads(res.content[0].text), dict)
 
     _run(_test())
 
@@ -178,7 +180,9 @@ def test_schema_sanitizer_repairs_untyped():
 
     assert props["empty_prop"]["type"] == "string"
     assert props["untyped_prop"]["type"] == "string"
-    assert props["empty_anyof"]["anyOf"][0]["type"] == "string"
+    # anyOf [{}, null] is repaired to a string branch; v0.9.6 collapses the null branch into a plain string
+    empty_anyof = props["empty_anyof"]
+    assert (empty_anyof.get("anyOf", [{}])[0].get("type") if "anyOf" in empty_anyof else empty_anyof.get("type")) == "string"
 
 
 def test_mcp_standard_schema_cleanliness():

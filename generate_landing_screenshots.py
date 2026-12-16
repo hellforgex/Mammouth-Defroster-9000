@@ -1,4 +1,4 @@
-"""Generate high-resolution, privacy-safe official screenshots for Mammouth Defroster 9000 v0.7.0."""
+"""Generate high-resolution, privacy-safe official screenshots for Defrostr."""
 
 import time
 import ctypes
@@ -71,8 +71,8 @@ def render_screenshot(appearance_mode: str, tab_key: str, output_file: str, cust
     ctk.set_appearance_mode(appearance_mode)
     ctk.set_default_color_theme("dark-blue")
 
-    app = gui.MammouthControlCenter()
-    app.title(f"Mammouth Defroster 9000 🦣❄️🔥 ({gui.APP_VERSION})")
+    app = gui.DefrostrControlCenter()
+    app.title(f"Defrostr ❄️🔥 ({gui.APP_VERSION})")
     app.geometry("1330x925+60+30")
 
     if appearance_mode == "Light":
@@ -107,7 +107,7 @@ def render_screenshot(appearance_mode: str, tab_key: str, output_file: str, cust
 
 def customize_dashboard_dark(app):
     if hasattr(app, "lbl_public_url"):
-        app.lbl_public_url.configure(text="https://mammouth-cockpit.ts.net/sse")
+        app.lbl_public_url.configure(text="https://defrostr-cockpit.ts.net/mcp")
 
     if hasattr(app, "lbl_local_url"):
         app.lbl_local_url.configure(text="http://127.0.0.1:8742/sse")
@@ -122,10 +122,10 @@ def customize_dashboard_dark(app):
         app.lbl_stat_uptime.configure(text="⏱️ Uptime: 01:24:50")
 
     if hasattr(app, "lbl_stat_tools"):
-        app.lbl_stat_tools.configure(text="⚡ 89 Tools active")
+        app.lbl_stat_tools.configure(text="⚡ 49 Tools active")
 
     if hasattr(app, "lbl_nav_tools"):
-        app.lbl_nav_tools.configure(text="⚡ 89 Tools active")
+        app.lbl_nav_tools.configure(text="⚡ 49 Tools active")
 
     if hasattr(app, "lbl_stat_cpu"):
         app.lbl_stat_cpu.configure(text="💻 CPU: 3.8%")
@@ -149,14 +149,14 @@ def customize_dashboard_dark(app):
         app.log_textbox.configure(state="normal")
         app.log_textbox.delete("1.0", "end")
         logs = [
-            "[12:00:01] Mammouth Defroster 9000 v0.7.0 initialized. Sovereign Cockpit Ready.",
+            "[12:00:01] Defrostr initialized. Sovereign Cockpit Ready.",
             "[12:00:01] [QUICK-LAUNCHER] Global summon hotkey active: Ctrl+Shift+M (ID: 2001)",
             "[12:00:01] [COPILOT] Screen Copilot global hotkey active: Ctrl+Shift+Space (ID: 2002)",
             "[12:00:01] [SMART CLIPBOARD] Global hotkey active: Ctrl+Shift+K (ID: 2003)",
             "[12:00:02] Starting in-process FastMCP server on 127.0.0.1:8742...",
             "[12:00:02] [NETWORK] Tailscale Funnel background proxy activated.",
-            "[12:00:02] Server is LIVE! Active Endpoint: https://mammouth-cockpit.ts.net/sse",
-            "[12:00:02] [CAPABILITIES] 15 Defrosted Modules loaded (89 tools total exposed).",
+            "[12:00:02] Server is LIVE! Active Endpoint: https://defrostr-cockpit.ts.net/mcp",
+            "[12:00:02] [CAPABILITIES] 18 Defrostr Modules loaded (49 streamlined tools active).",
             "[12:00:02] [SELF-TOOLING] Autonomous Skill Engine active ($0.00 local execution).",
             "[12:00:02] [SECURITY] Fail-Closed token authentication & DPAPI credentials active.",
             "[12:00:03] [INDEXER] SQLite FTS5 Workspace Indexer ready for ./workspace.",
@@ -171,7 +171,7 @@ def customize_settings_light(app):
         app.theme_menu.set("Light")
 
     if hasattr(app, "lbl_nav_tools"):
-        app.lbl_nav_tools.configure(text="⚡ 89 Tools active")
+        app.lbl_nav_tools.configure(text="⚡ 49 Tools active")
 
     if hasattr(app, "lbl_nav_cpu"):
         app.lbl_nav_cpu.configure(text="CPU: 3.8%")
@@ -185,7 +185,7 @@ def customize_settings_light(app):
 
 def customize_tools_dark(app):
     if hasattr(app, "lbl_nav_tools"):
-        app.lbl_nav_tools.configure(text="⚡ 89 Tools active")
+        app.lbl_nav_tools.configure(text="⚡ 49 Tools active")
 
     if hasattr(app, "lbl_nav_cpu"):
         app.lbl_nav_cpu.configure(text="CPU: 3.8%")
@@ -208,7 +208,7 @@ if __name__ == "__main__":
     render_screenshot("Dark", "📊 Dashboard & Live Console", "cockpit_dark.png", customize_dashboard_dark)
 
     print("Generating cockpit_light.png...")
-    render_screenshot("Light", "⚙️ Security & Settings", "cockpit_light.png", customize_settings_light)
+    render_screenshot("Light", "🛡️ Security", "cockpit_light.png", customize_settings_light)
 
     print("Generating cockpit_tools.png...")
     render_screenshot("Dark", "⚡ Modular Capabilities (15 Modules)", "cockpit_tools.png", customize_tools_dark)

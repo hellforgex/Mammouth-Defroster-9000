@@ -191,21 +191,25 @@ def normalize_agent(entry: Any) -> tuple[dict[str, Any] | None, str, list[str]]:
     ok, err, warnings = validate_agent_url(url)
     if not ok:
         return None, f"Agent '{agent_id}': {err}", []
+    raw_kind = entry.get("type")
+    kind = "agent" if raw_kind is None or not str(raw_kind).strip() else str(raw_kind).strip().lower()
+    if kind not in ("agent", "web_app"):
+        return None, "Entry type must be Agent or Web App.", []
     try:
-        cmd = parse_sign_in_command(entry.get("sign_in_command") or [])
+        cmd = parse_sign_in_command(entry.get("sign_in_command") or []) if kind == "agent" else []
     except ValueError as ex:
         return None, f"Agent '{agent_id}': {ex}", []
     user_data_dir = str(entry.get("user_data_dir") or "").strip() or default_profile_dir(agent_id)
     clean = {
         "id": agent_id,
+        "type": kind,
         "name": name,
         "url": url,
         "enabled": bool(entry.get("enabled", True)),
         "user_data_dir": user_data_dir,
         "sign_in_command": cmd,
-        "composer_selector": str(entry.get("composer_selector") or "").strip()[:MAX_SELECTOR_LENGTH],
-        "send_selector": str(entry.get("send_selector") or "").strip()[:MAX_SELECTOR_LENGTH],
-        "response_selector": str(entry.get("response_selector") or "").strip()[:MAX_SELECTOR_LENGTH],
+        **{key: (str(entry.get(key) or "").strip()[:MAX_SELECTOR_LENGTH] if kind == "agent" else "")
+           for key in ("composer_selector", "send_selector", "response_selector")},
     }
     return clean, "", warnings
 
@@ -246,14 +250,15 @@ def get_agent(hub_cfg: Any, agent_id: Any) -> dict[str, Any] | None:
     return None
 
 
-def enabled_agents(hub_cfg: Any) -> list[dict[str, Any]]:
-    return [a for a in normalize_agent_hub(hub_cfg)["agents"] if a.get("enabled", True)]
+def enabled_agents(hub_cfg: Any, *, include_web_apps: bool = False) -> list[dict[str, Any]]:
+    return [a for a in normalize_agent_hub(hub_cfg)["agents"]
+            if a["enabled"] and (include_web_apps or a["type"] == "agent")]
 
 
-def get_active_agent(hub_cfg: Any) -> dict[str, Any] | None:
-    """The configured active agent if enabled, else the first enabled agent, else None."""
+def get_active_agent(hub_cfg: Any, *, include_web_apps: bool = False) -> dict[str, Any] | None:
+    """Return the active eligible entry, or the first enabled eligible entry."""
     hub = normalize_agent_hub(hub_cfg)
-    agents = [a for a in hub["agents"] if a.get("enabled", True)]
+    agents = [a for a in hub["agents"] if a["enabled"] and (include_web_apps or a["type"] == "agent")]
     for a in agents:
         if a["id"] == hub["active"]:
             return a
@@ -277,7 +282,8 @@ def validate_agent_target(target: Any, hub_cfg: Any) -> tuple[str | None, str]:
         return AGENT_WEB_TARGET, ""
     if not is_valid_agent_id(agent_id):
         return None, f"Invalid agent id in target '{target}'."
-    if get_agent(hub_cfg, agent_id) is None:
+    agent = get_agent(hub_cfg, agent_id)
+    if agent is None or agent["type"] != "agent":
         return None, f"Unknown Agent Hub agent '{agent_id}'. Configure it in Settings → Agent Hub first."
     return f"{AGENT_WEB_TARGET}:{agent_id}", ""
 

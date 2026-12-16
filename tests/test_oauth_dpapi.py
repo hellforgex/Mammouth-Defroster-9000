@@ -110,15 +110,28 @@ class TestOAuthDPAPIEncryption(unittest.TestCase):
             appdata = Path(tmp) / "appdata"
             root.mkdir()
             (root / "oauth.db").write_bytes(b"local-db")
-            env = {"APPDATA": str(appdata), "MAMMOUTH_DEFROSTER_OAUTH_DB": ""}
+            env = {"APPDATA": str(appdata), "DEFROSTR_OAUTH_DB": "", "MAMMOUTH_DEFROSTER_OAUTH_DB": ""}
             with patch.dict(os.environ, env), patch.object(server, "ROOT_DIR", root), \
                     patch.object(sys, "frozen", True, create=True):
                 path = server._resolve_oauth_db_path()
-                self.assertEqual(path, appdata / "MammouthDefroster9000" / "oauth.db")
+                self.assertEqual(path, appdata / "Defrostr" / "oauth.db")
                 self.assertEqual(path.read_bytes(), b"local-db")
                 # An existing central DB is never overwritten by a later install
                 (root / "oauth.db").write_bytes(b"newer-install")
                 self.assertEqual(server._resolve_oauth_db_path().read_bytes(), b"local-db")
+
+            # Legacy %APPDATA%\MammouthDefroster9000\oauth.db migrates to Defrostr on first frozen launch
+            appdata2 = Path(tmp) / "appdata2"
+            legacy_dir = appdata2 / "MammouthDefroster9000"
+            legacy_dir.mkdir(parents=True)
+            (legacy_dir / "oauth.db").write_bytes(b"legacy-central-db")
+            env2 = {"APPDATA": str(appdata2), "DEFROSTR_OAUTH_DB": "", "MAMMOUTH_DEFROSTER_OAUTH_DB": ""}
+            with patch.dict(os.environ, env2), patch.object(server, "ROOT_DIR", root), \
+                    patch.object(sys, "frozen", True, create=True):
+                migrated = server._resolve_oauth_db_path()
+                self.assertEqual(migrated, appdata2 / "Defrostr" / "oauth.db")
+                self.assertEqual(migrated.read_bytes(), b"legacy-central-db")
+
             with patch.dict(os.environ, env), patch.object(server, "ROOT_DIR", root):
                 self.assertEqual(server._resolve_oauth_db_path(), root / "oauth.db")
 

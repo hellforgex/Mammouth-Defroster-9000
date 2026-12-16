@@ -1,0 +1,19 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1.0",
+	"FriendlyName": "Viewport Context",
+	"Description": "Exposes the active editor/PIE viewport (camera, look target, visible actors, selection, output log, screenshot) as JSON on a loopback-only HTTP endpoint so LLM tools know what you are looking at.",
+	"Category": "Editor",
+	"CreatedBy": "Mammouth Defroster 9000",
+	"CanContainContent": false,
+	"IsBetaVersion": true,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "ViewportContext",
+			"Type": "Editor",
+			"LoadingPhase": "PostEngineInit"
+		}
+	]
+}

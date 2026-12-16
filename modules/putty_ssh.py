@@ -63,7 +63,7 @@ def _encrypt_dpapi(plaintext: str) -> str:
         import win32crypt
         encrypted_blob = win32crypt.CryptProtectData(
             plaintext.encode("utf-8"),
-            "MammouthSSHSecret",
+            "DefrostrSSHSecret",
             None,
             None,
             None,

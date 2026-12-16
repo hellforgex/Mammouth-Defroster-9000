@@ -206,17 +206,17 @@ class TestMammouthCodeModule(unittest.TestCase):
             data = json.load(f)
 
         self.assertIn("mcp", data)
-        self.assertIn("mammouth-defroster-9000", data["mcp"])
-        entry = data["mcp"]["mammouth-defroster-9000"]
+        self.assertIn("defrostr", data["mcp"])
+        entry = data["mcp"]["defrostr"]
         self.assertEqual(entry["url"], server_url)
         # The workspace file may end up in a repo, so it references an env var instead of the token
-        self.assertEqual(entry["headers"]["Authorization"], "Bearer {env:MAMMOUTH_DEFROSTER_TOKEN}")
+        self.assertEqual(entry["headers"]["Authorization"], "Bearer {env:DEFROSTR_TOKEN}")
         self.assertNotIn(api_token, local_cfg_file.read_text(encoding="utf-8"))
         self.assertTrue(entry["enabled"])
 
         # The global (per-user) config keeps the real token
         with open(global_temp, encoding="utf-8") as f:
-            global_entry = json.load(f)["mcp"]["mammouth-defroster-9000"]
+            global_entry = json.load(f)["mcp"]["defrostr"]
         self.assertEqual(global_entry["headers"]["Authorization"], f"Bearer {api_token}")
 
     @patch("modules.mammouth_code.get_mammouth_executable", return_value="C:\\dummy\\mammouth.exe")

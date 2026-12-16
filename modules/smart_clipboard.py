@@ -1,5 +1,5 @@
 """
-Mammouth Defroster 9000 - Smart Clipboard AI & Quick-Actions Module
+Defrostr - Smart Clipboard AI & Quick-Actions Module
 Provides Unicode clipboard reading and writing via native Win32 API,
 deterministic text/data formatters, and AI quick actions
 (explain, fix_bug, translate, format_data, git_commit, summarize).

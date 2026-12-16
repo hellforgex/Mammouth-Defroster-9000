@@ -1,5 +1,5 @@
 """
-Runtime verification script for compiled MammouthDefroster9000-server.exe binary.
+Runtime verification script for compiled Defrostr-server.exe binary.
 Executes live Windows blackbox testing for sovereign security gates:
   (a) request without token => 401 Unauthorized
   (b) 5x bad token => 429 Too Many Requests progressive backoff
@@ -47,7 +47,7 @@ def make_http_request(url: str, token: str = None, headers: dict = None) -> tupl
 
 def run_runtime_checks(server_exe_path: str, test_port: int = 8991):
     print("=" * 60)
-    print("MAMMOUTH DEFROSTER 9000 - COMPILED BINARY RUNTIME VERIFICATION")
+    print("DEFROSTR - COMPILED BINARY RUNTIME VERIFICATION")
     print("=" * 60)
     print(f"Target Binary: {server_exe_path}")
     print(f"Target Port:   {test_port}")
@@ -168,7 +168,7 @@ def run_runtime_checks(server_exe_path: str, test_port: int = 8991):
 
 if __name__ == "__main__":
     exe_target = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
-        os.path.dirname(__file__), "..", "dist", "MammouthDefroster9000", "MammouthDefroster9000-server.exe"
+        os.path.dirname(__file__), "..", "dist", "Defrostr", "Defrostr-server.exe"
     )
     exe_target = os.path.abspath(exe_target)
     success = run_runtime_checks(exe_target, test_port=8991)

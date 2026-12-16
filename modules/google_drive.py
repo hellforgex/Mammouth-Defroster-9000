@@ -30,10 +30,10 @@ OAUTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 DRIVE_SCOPES = "https://www.googleapis.com/auth/drive"
 
-# Application identification for Defroster 9000
-DEFAULT_USER_AGENT = "Defroster9000/0.3.0 (Mammouth.ai)"
-DEFAULT_CLIENT_ID = os.environ.get("DEFROSTER_GDRIVE_CLIENT_ID", "")
-DEFAULT_CLIENT_SECRET = os.environ.get("DEFROSTER_GDRIVE_CLIENT_SECRET", "")
+# Application identification for Defrostr
+DEFAULT_USER_AGENT = "Defrostr/0.9.7"
+DEFAULT_CLIENT_ID = os.environ.get("DEFROSTR_GDRIVE_CLIENT_ID", "") or os.environ.get("DEFROSTER_GDRIVE_CLIENT_ID", "")
+DEFAULT_CLIENT_SECRET = os.environ.get("DEFROSTR_GDRIVE_CLIENT_SECRET", "") or os.environ.get("DEFROSTER_GDRIVE_CLIENT_SECRET", "")
 
 # DPAPI encryption for token storage (Fail-closed per SECURITY.md:40)
 try:
@@ -51,7 +51,7 @@ def _encrypt_dpapi(plaintext: str) -> str:
         raise RuntimeError("Windows DPAPI (pywin32) is required for Google Drive token encryption. Plaintext storage is prohibited.")
     try:
         data_bytes = plaintext.encode("utf-8")
-        encrypted = win32crypt.CryptProtectData(data_bytes, "MammouthGDriveSecret", None, None, None, 0)
+        encrypted = win32crypt.CryptProtectData(data_bytes, "DefrostrGDriveSecret", None, None, None, 0)
         return "dpapi:" + base64.b64encode(encrypted).decode("ascii")
     except Exception as ex:
         raise RuntimeError(f"DPAPI Encryption Error: {ex}. Plaintext token storage is prohibited.") from ex
@@ -380,18 +380,18 @@ class _OAuthCallbackHandler(BaseHTTPRequestHandler):
                 success_html = """
                 <!DOCTYPE html>
                 <html>
-                <head><title>Mammouth Defroster 9000 - Connected</title>
+                <head><title>Defrostr - Connected</title>
                 <style>
-                    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0A0A0C; color: #F3F4F6; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
-                    .card { background: #14151B; border: 1px solid #22242E; padding: 40px; border-radius: 12px; text-align: center; max-width: 450px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }
+                    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #000000; color: #F1F5F9; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
+                    .card { background: #05070B; border: 1px solid #1E293B; padding: 40px; border-radius: 12px; text-align: center; max-width: 450px; box-shadow: 0 16px 40px rgba(0,0,0,0.85); }
                     h1 { color: #10B981; font-size: 22px; margin-bottom: 12px; }
-                    p { color: #9CA3AF; font-size: 14px; line-height: 1.5; }
+                    p { color: #94A3B8; font-size: 14px; line-height: 1.5; }
                 </style>
                 </head>
                 <body>
                 <div class="card">
-                    <h1>🦣 Google Drive Connected!</h1>
-                    <p>Authentication was completed automatically. Mammouth Defroster 9000 now has access to Google Drive.</p>
+                    <h1>❄️ Google Drive Connected!</h1>
+                    <p>Authentication was completed automatically. Defrostr now has access to Google Drive.</p>
                     <p style="margin-top: 20px; font-size: 12px; color: #64748B;">You can safely close this browser window and return to the application.</p>
                 </div>
                 </body>
@@ -418,9 +418,9 @@ def start_oauth_flow(port: int = 8085, timeout_seconds: int = 120) -> dict[str, 
             "success": False,
             "error": (
                 "No Google Cloud OAuth Client ID configured.\n\n"
-                "To connect Google Drive as 'Defroster 9000':\n"
+                "To connect Google Drive as 'Defrostr':\n"
                 "1. Go to Google Cloud Console (APIs & Services > Credentials)\n"
-                "2. Create an OAuth 2.0 Client ID for 'Desktop app' named 'Defroster 9000'\n"
+                "2. Create an OAuth 2.0 Client ID for 'Desktop app' named 'Defrostr'\n"
                 "3. In Cockpit Settings (Section 7), paste your Client ID or click 'Import credentials.json'."
             )
         }
@@ -860,7 +860,7 @@ def gdrive_upload_from_workspace(
     }
 
     # Multipart upload payload
-    boundary = "-------MammouthDefrosterBoundary" + str(int(time.time()))
+    boundary = "-------DefrostrBoundary" + str(int(time.time()))
     body = (
         f"--{boundary}\r\n"
         "Content-Type: application/json; charset=UTF-8\r\n\r\n"
@@ -915,7 +915,7 @@ def gdrive_write_file(
         "mimeType": mime_type
     }
 
-    boundary = "-------MammouthDefrosterBoundary" + str(int(time.time()))
+    boundary = "-------DefrostrBoundary" + str(int(time.time()))
     body = (
         f"--{boundary}\r\n"
         "Content-Type: application/json; charset=UTF-8\r\n\r\n"

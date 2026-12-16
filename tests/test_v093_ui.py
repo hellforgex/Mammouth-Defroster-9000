@@ -1,4 +1,4 @@
-"""Tests for the Defrostr v0.9.3 UI changes and test isolation:
+"""Tests for the Defrostr v0.9.4 UI changes and test isolation:
 - tests never run against the developer's src/config.json (port / public tunnel isolation)
 - dialogs, the sidebar navigation and settings scroll and fit the screen (small windows, high DPI)
 - the Agent Hub is the first web tab and is selected on launch (embedded_browser.startup_tab)
@@ -220,7 +220,7 @@ class TestTabControlHostWiring(_AppTestBase):
         self.assertTrue(alpha.tab_bridge_enabled)
         self.assertTrue(app.chatgpt_browser.tab_bridge_enabled)
         # bridge events from the frame land in the hub channel of that tab
-        alpha.tab_event_cb({"type": "df_tab", "ev": "ready", "busy": False, "login": False, "composer": True, "title": "T"})
+        alpha.tab_event_cb({"type": "df_tab", "v": 1, "doc": "abcdef0123456789", "ev": "ready", "busy": False, "login": False, "composer": True, "title": "T"})
         listing = {t["target"]: t for t in tc.get_hub().tabs_list()["tabs"]}
         self.assertEqual(listing["agent_web:alpha"]["state"], "idle")
         app.config_data["agent_hub"]["enabled"] = False
@@ -242,17 +242,33 @@ class TestTabControlHostWiring(_AppTestBase):
 class TestVersionAlignmentV093(unittest.TestCase):
     def test_version_alignment_v093(self):
         import server
-        self.assertEqual(gui.APP_VERSION, "v0.9.3")
-        self.assertIn("Defrostr (v0.9.3)", server.mcp.instructions or "")
-        self.assertIn('version = "0.9.3"', (SRC_DIR / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(gui.APP_VERSION, "v0.9.7")
+        self.assertIn("Defrostr (v0.9.7)", server.mcp.instructions or "")
+        self.assertIn('version = "0.9.7"', (SRC_DIR / "pyproject.toml").read_text(encoding="utf-8"))
         build_bat = (SRC_DIR / "build.bat").read_text(encoding="utf-8")
-        self.assertIn("MammouthDefroster9000-v0.9.3-windows-x64.zip", build_bat)
+        self.assertIn("Defrostr-v0.9.7-windows-x64.zip", build_bat)
         self.assertIn("DEFROSTR_KEEP_RUNNING", build_bat)
-        spec = (SRC_DIR / "MammouthDefroster9000.spec").read_text(encoding="utf-8")
+        spec = (SRC_DIR / "Defrostr.spec").read_text(encoding="utf-8")
         self.assertIn("'modules.tab_control'", spec)
         changelog = (SRC_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertLess(changelog.index("## [0.9.3]"), changelog.index("## [0.9.2]"))
-        self.assertTrue((SRC_DIR / "RELEASE_BODY_v0.9.3.md").exists())
+        self.assertTrue((SRC_DIR / "RELEASE_BODY_v0.9.6.md").exists())
+
+    def test_seamless_tabview_hides_top_strip_completely(self):
+        import customtkinter as ctk
+        root = ctk.CTk()
+        root.attributes("-alpha", 0.0)
+        try:
+            tv = gui._SeamlessTabview(root, border_width=0, corner_radius=0, fg_color=gui.THEME_BG)
+            tv.add("tab1")
+            tv.insert(0, "tab0")
+            tv._set_scaling(1.25, 1.25)
+            tv.configure(fg_color=gui.THEME_BG)
+            for row in (0, 1, 2):
+                self.assertEqual(tv.grid_rowconfigure(row)["minsize"], 0)
+            self.assertFalse(bool(tv._segmented_button.winfo_manager()))
+        finally:
+            root.destroy()
 
 
 if __name__ == "__main__":

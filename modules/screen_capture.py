@@ -538,7 +538,7 @@ def _ensure_dpi_awareness():
 
 
 def is_defroster_window(hwnd: int) -> bool:
-    """Check if the given HWND belongs to Mammouth Defroster 9000 or its children (WebView2)."""
+    """Check if the given HWND belongs to Defrostr or its children (WebView2)."""
     if sys.platform != "win32" or not hwnd:
         return False
     try:
@@ -554,7 +554,12 @@ def is_defroster_window(hwnd: int) -> bool:
             import psutil
             proc = psutil.Process(pid.value)
             proc_name = proc.name().lower()
-            if proc_name in ("mammouthdefroster9000.exe", "mammouthdefroster9000-server.exe"):
+            if proc_name in (
+                "defrostr.exe",
+                "defrostr-server.exe",
+                "mammouthdefroster9000.exe",
+                "mammouthdefroster9000-server.exe",
+            ):
                 return True
             parent = proc.parent()
             if parent and parent.pid == cur_pid:
@@ -565,7 +570,8 @@ def is_defroster_window(hwnd: int) -> bool:
         if length > 0:
             buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buf, length + 1)
-            if "mammouth defroster" in buf.value.lower():
+            title_l = buf.value.lower()
+            if "defrostr" in title_l or "mammouth defroster" in title_l:
                 return True
     except Exception:
         pass

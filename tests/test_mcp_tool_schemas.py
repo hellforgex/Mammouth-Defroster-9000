@@ -61,12 +61,15 @@ class TestMcpToolSchemas(unittest.TestCase):
         self.assertIn('not found', del_res.lower())
 
     def test_defroster_catalog_all(self):
-        """Test defroster_catalog returns full categories and dynamic tooling advice."""
+        """Test defroster_catalog returns every category as one line of tool names plus a short hint (v0.9.6)."""
         res = defroster_catalog()
         self.assertEqual(res['status'], 'success')
         self.assertIn('files', res['categories'])
         self.assertIn('browser', res['categories'])
-        self.assertIn('dynamic_tooling_advice', res)
+        self.assertIn('file_read', res['categories']['files'])
+        self.assertIn('hint', res)
+        self.assertNotIn('dynamic_tooling_advice', res)
+        self.assertNotIn('execution_guidance', res)
 
     def test_defroster_catalog_filter_category(self):
         """Test defroster_catalog category filter."""

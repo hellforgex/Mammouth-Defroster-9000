@@ -1,6 +1,6 @@
 # 🛡️ Security Architecture & Vulnerability Prevention Standards
 
-> **Mammouth Defroster 9000** — Sovereign FastMCP Desktop Cockpit  
+> **Defrostr** — Sovereign FastMCP Desktop Cockpit  
 > Security Architecture Specification, Hardening Standards & Threat Model (Round 6 Verified)
 
 ---
@@ -18,7 +18,7 @@
 
 ## 📁 2. File Operations & Path Sandboxing (Fail-Closed)
 * **Fail-Closed Workspace Sandbox:** `_get_sandbox_config()` always defaults to `enforce_sandbox = True` if `config.json` is missing or corrupted.
-* **Secret-File Read Protection (`protect_secret_files`):** Enabled by default (`true`, fail-closed). `file_read` blocks credential/token files (`.env`, `.env.*`, `credentials.json`, `gdrive_token.json`, `service_account.json`, `storage_state.json`, `*.token.json`, `oauth.db`, SSH private keys, `*.pfx`/`*.p12`/`*.ppk`, and Defroster's own `config.json` / `hosts.json`) and `file_search_text` skips them, while `*.example` / `*.sample` / `*.template` remain readable.
+* **Secret-File Read Protection (`protect_secret_files`):** Enabled by default (`true`, fail-closed). `file_read` blocks credential/token files (`.env`, `.env.*`, `credentials.json`, `gdrive_token.json`, `service_account.json`, `storage_state.json`, `*.token.json`, `oauth.db`, SSH private keys, `*.pfx`/`*.p12`/`*.ppk`, and Defrostr's own `config.json` / `hosts.json`) and `file_search_text` skips them, while `*.example` / `*.sample` / `*.template` remain readable.
 * **Path Canonicalization:** Input paths are normalized to strip UNC namespaces (`\\?\`, `\\.\`, `\\?\UNC\`), resolve DOS 8.3 short names via `GetLongPathNameW`, and resolve symlinks/junctions via `os.path.realpath`. All boundary containment checks use casefolded path strings (`.casefold()`).
 * **System & Credential Directory Write Guards:** Direct write operations into Windows operating system directories (`C:\Windows`, `C:\Program Files`, `C:\ProgramData`) and sensitive user credential directories (`.ssh`, `.aws`, `.azure`, `.kube`, `.gnupg`, `Startup`) are unconditionally prohibited.
 * **Binary File Filtering:** Text search utilities (`file_search_text`) perform null-byte detection (`b'\x00' in chunk`) to skip binary files.

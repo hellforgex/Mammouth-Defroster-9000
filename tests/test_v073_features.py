@@ -35,7 +35,7 @@ class TestV073Features(unittest.TestCase):
                 script = f.read()
 
             self.assertIn("WaitForExit(15000)", script, "Must wait cleanly for process PID to exit")
-            self.assertIn("taskkill /f /im MammouthDefroster9000-server.exe", script, "Must terminate background server")
+            self.assertIn("taskkill /f /im Defrostr-server.exe", script, "Must terminate background server")
             self.assertIn("robocopy", script, "Must use robocopy for robust file transfer")
             self.assertIn("/R:5 /W:1", script, "Robocopy must configure retries on locked files")
             self.assertIn("/XF config.json oauth.db tasks.db memory.db hosts.json credentials.json", script, "Must exclude user databases")

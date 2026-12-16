@@ -1,6 +1,6 @@
 """
-Mammouth Defroster 9000 - Embedded Browser Module (Mammouth.ai In-App WebView2)
-Hosts a native Microsoft Edge WebView2 control embedded directly into the CustomTkinter Cockpit.
+Defrostr - Embedded Browser Module (Isolated In-App WebView2 Tabs)
+Hosts a native Microsoft Edge WebView2 control embedded directly into the Defrostr Cockpit.
 Provides persistent sessions, navigation controls, and seamless MCP URL clipboard integration.
 """
 
@@ -85,6 +85,9 @@ def _is_trusted_web_origin(source: Any, start_url: Any = None) -> bool:
             return True
     return False
 
+MAX_WEB_MESSAGE_CHARS = 700_000  # raw page message cap (answers are capped lower after parsing)
+
+
 def _is_tab_bridge_origin(source: Any, start_url: Any) -> bool:
     """True if a tab-control bridge message comes from the tab's own start origin.
 
@@ -100,6 +103,9 @@ def _is_tab_bridge_origin(source: Any, start_url: Any) -> bool:
     except Exception:
         return False
     if src.scheme.lower() not in ("https", "http") or not src.hostname:
+        return False
+    # Outbound/inbound tab control needs a secure origin: HTTPS, or plain HTTP on a loopback host only.
+    if src.scheme.lower() == "http" and (src.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
         return False
     return (
         src.scheme.lower() == start.scheme.lower()
@@ -181,7 +187,7 @@ def _is_download_uri(uri: str) -> bool:
     return False
 
 
-def _native_save_file_dialog(initial_dir: str, default_name: str, title: str = "Mammouth — Save File", hwnd_owner: int = 0) -> str | None:
+def _native_save_file_dialog(initial_dir: str, default_name: str, title: str = "Defrostr — Save File", hwnd_owner: int = 0) -> str | None:
     """Prompts the user with native Windows SaveFileDialog on a dedicated STA thread.
     Uses WinForms SaveFileDialog which is modern, thread-safe, STA-compatible and non-blocking."""
     try:
@@ -287,17 +293,17 @@ PLAN_MULTIPLIERS = {
     "none": (0, "Free / None")
 }
 
-# Mammouth AI Authentic Color Scheme (Matching Official Branding Kit)
-BROWSER_TOOLBAR_BG = ("#EDE3D4", "#1E1E22")
-BROWSER_TOOLBAR_BORDER = ("#DDC7AB", "#423E3A")
-BROWSER_BTN_BG = ("#EDE3D4", "#38363A")
-BROWSER_BTN_HOVER = ("#DDC7AB", "#464349")
-BROWSER_BTN_BORDER = ("#DDC7AB", "#4E4944")
-BROWSER_TEXT = ("#311A17", "#FCFAF7")
-BROWSER_TEXT_MUTED = ("#754533", "#A89F97")
-BROWSER_ACCENT = ("#9F6C45", "#B88557")
-BROWSER_ACCENT_HOVER = ("#754533", "#C8A37C")
-BROWSER_VIEWPORT_BG = ("#F2EBE1", "#242428")
+# Defrostr OLED Cryo-Ember Toolbar Palette (harmonized with Modern Cockpit Shell)
+BROWSER_TOOLBAR_BG = ("#E9EFF7", "#05070B")
+BROWSER_TOOLBAR_BORDER = ("#CBD5E1", "#1B2434")
+BROWSER_BTN_BG = ("#FFFFFF", "#0D121B")
+BROWSER_BTN_HOVER = ("#F1F5F9", "#162032")
+BROWSER_BTN_BORDER = ("#CBD5E1", "#24324A")
+BROWSER_TEXT = ("#0F172A", "#F8FAFC")
+BROWSER_TEXT_MUTED = ("#475569", "#94A3B8")
+BROWSER_ACCENT = ("#0284C7", "#0EA5E9")
+BROWSER_ACCENT_HOVER = ("#0369A1", "#38BDF8")
+BROWSER_VIEWPORT_BG = ("#F2F5FA", "#000000")
 
 BASE_THRESHOLD_CENTS = 150  # GAUGE_MAX_CENTS in Mammouth.ai ($1.50 per 3h session window)
 
@@ -390,7 +396,7 @@ def parse_mammouth_quota_data(payload: Any | None) -> dict[str, Any]:
     }
 
 
-class MammouthBrowserFrame(ctk.CTkFrame):
+class DefrostrBrowserFrame(ctk.CTkFrame):
     """Modern embedded browser widget hosting AI web chats (ChatGPT, Claude, Gemini, Mammouth.ai) inside the Cockpit."""
 
     def __init__(
@@ -408,15 +414,19 @@ class MammouthBrowserFrame(ctk.CTkFrame):
         composer_selector: str | None = None,
         send_selector: str | None = None,
         response_selector: str | None = None,
+        embedded_only: bool = False,
         **kwargs
     ):
-        super().__init__(master, **kwargs)
+        super().__init__(master, fg_color=BROWSER_VIEWPORT_BG, corner_radius=0, **kwargs)
+        self.embedded_only = embedded_only
         # Optional per-site CSS selectors (Agent Hub); empty = generic composer/send heuristics
         self.composer_selector = str(composer_selector or "").strip()
         self.send_selector = str(send_selector or "").strip()
         self.response_selector = str(response_selector or "").strip()
         # Chat tab control: page bridge (opt-in) and the callback that receives its events
         self.tab_bridge_enabled = False
+        self._doc_generation = 0          # bumped on every top-level navigation start (tab control binds ops to it)
+        self.tab_nav_cb = None
         self.tab_event_cb: Callable[[dict[str, Any]], None] | None = None
         self._tab_bridge_registered = False
         self.get_mcp_url_cb = get_mcp_url_cb
@@ -471,10 +481,10 @@ class MammouthBrowserFrame(ctk.CTkFrame):
                 pass
 
     def _build_ui(self):
-        # 1. Sleek, Modern Navigation Bar (Mammouth Authentic Sandstone / Warm Charcoal)
+        # 1. Sleek, Modern Navigation Bar (Harmonized with Defrostr Cockpit)
         self.toolbar = ctk.CTkFrame(
             self,
-            height=32,
+            height=36,
             corner_radius=0,
             fg_color=BROWSER_TOOLBAR_BG,
             border_width=1,
@@ -484,14 +494,14 @@ class MammouthBrowserFrame(ctk.CTkFrame):
 
         # Nav Buttons: Back, Forward, Reload, Home
         btn_nav_box = ctk.CTkFrame(self.toolbar, fg_color="transparent")
-        btn_nav_box.pack(side="left", padx=8, pady=3)
+        btn_nav_box.pack(side="left", padx=8, pady=4)
 
         self.btn_back = ctk.CTkButton(
             btn_nav_box,
             text="◀",
             width=28,
-            height=24,
-            corner_radius=4,
+            height=26,
+            corner_radius=6,
             fg_color=BROWSER_BTN_BG,
             hover_color=BROWSER_BTN_HOVER,
             text_color=BROWSER_TEXT,
@@ -506,8 +516,8 @@ class MammouthBrowserFrame(ctk.CTkFrame):
             btn_nav_box,
             text="▶",
             width=28,
-            height=24,
-            corner_radius=4,
+            height=26,
+            corner_radius=6,
             fg_color=BROWSER_BTN_BG,
             hover_color=BROWSER_BTN_HOVER,
             text_color=BROWSER_TEXT,
@@ -520,14 +530,14 @@ class MammouthBrowserFrame(ctk.CTkFrame):
 
         self.btn_reload = ctk.CTkButton(
             btn_nav_box,
-            text="🔄",
+            text="↻",
             width=28,
-            height=24,
-            corner_radius=4,
+            height=26,
+            corner_radius=6,
             fg_color=BROWSER_BTN_BG,
             hover_color=BROWSER_BTN_HOVER,
             text_color=BROWSER_TEXT,
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(size=13, weight="bold"),
             border_width=1,
             border_color=BROWSER_BTN_BORDER,
             command=self.reload
@@ -536,14 +546,14 @@ class MammouthBrowserFrame(ctk.CTkFrame):
 
         self.btn_home = ctk.CTkButton(
             btn_nav_box,
-            text="🏠",
+            text="⌂",
             width=28,
-            height=24,
-            corner_radius=4,
+            height=26,
+            corner_radius=6,
             fg_color=BROWSER_BTN_BG,
             hover_color=BROWSER_BTN_HOVER,
             text_color=BROWSER_TEXT,
-            font=ctk.CTkFont(size=11),
+            font=ctk.CTkFont(size=13, weight="bold"),
             border_width=1,
             border_color=BROWSER_BTN_BORDER,
             command=self.go_home
@@ -553,30 +563,21 @@ class MammouthBrowserFrame(ctk.CTkFrame):
         if self.brand_name == "Gemini":
             self.btn_gemini_devmode = ctk.CTkButton(
                 btn_nav_box,
-                text="🧪 DevMode",
-                width=82,
-                height=24,
-                corner_radius=4,
-                fg_color=("#EFF6FF", "#1E293B"),
-                hover_color=("#DBEAFE", "#2A3A52"),
-                text_color=("#1D4ED8", "#60A5FA"),
+                text="DevMode",
+                width=78,
+                height=26,
+                corner_radius=6,
+                fg_color=("#EFF6FF", "#0A192F"),
+                hover_color=("#DBEAFE", "#13294B"),
+                text_color=("#0284C7", "#38BDF8"),
                 font=ctk.CTkFont(size=11, weight="bold"),
                 border_width=1,
-                border_color=("#BFDBFE", "#3B5275"),
+                border_color=("#BFDBFE", "#1E3A5F"),
                 command=self.open_gemini_devmode
             )
-            self.btn_gemini_devmode.pack(side="left", padx=(4, 2))
+            self.btn_gemini_devmode.pack(side="left", padx=(6, 2))
 
-        # Download status feedback label
-        self.lbl_download_status = ctk.CTkLabel(
-            self.toolbar,
-            text="",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            text_color="#10B981"
-        )
-        self.lbl_download_status.pack(side="left", padx=10)
-
-        # Right Action Buttons: External Browser & Zen Mode
+        # Pack right-side action buttons before expandable left labels so narrow chat panes never clip them.
         btn_action_box = ctk.CTkFrame(self.toolbar, fg_color="transparent")
         btn_action_box.pack(side="right", padx=8, pady=3)
 
@@ -609,10 +610,10 @@ class MammouthBrowserFrame(ctk.CTkFrame):
 
         self.btn_ext_browser = ctk.CTkButton(
             btn_action_box,
-            text="🌐 Open in Browser",
-            width=135,
-            height=24,
-            corner_radius=4,
+            text="Open in Browser",
+            width=124,
+            height=26,
+            corner_radius=6,
             fg_color=BROWSER_BTN_BG,
             hover_color=BROWSER_BTN_HOVER,
             text_color=BROWSER_TEXT,
@@ -621,14 +622,15 @@ class MammouthBrowserFrame(ctk.CTkFrame):
             border_color=BROWSER_BTN_BORDER,
             command=lambda: webbrowser.open(self.start_url)
         )
-        self.btn_ext_browser.pack(side="right")
+        if not self.embedded_only:
+            self.btn_ext_browser.pack(side="right")
 
         self.btn_zen = ctk.CTkButton(
             btn_action_box,
             text="🧘 Zen",
-            width=80,
-            height=24,
-            corner_radius=4,
+            width=82,
+            height=26,
+            corner_radius=6,
             fg_color=BROWSER_BTN_BG,
             hover_color=BROWSER_BTN_HOVER,
             text_color=BROWSER_TEXT,
@@ -639,46 +641,82 @@ class MammouthBrowserFrame(ctk.CTkFrame):
         )
         self.btn_zen.pack(side="right", padx=(0, 6))
 
+        self.lbl_brand_chip = ctk.CTkLabel(
+            self.toolbar,
+            text=f"●  {self.brand_name} · Isolated Profile",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=BROWSER_TEXT_MUTED
+        )
+        self.lbl_brand_chip.pack(side="left", padx=(6, 4))
+
+        # Download status feedback label
+        self.lbl_download_status = ctk.CTkLabel(
+            self.toolbar,
+            text="",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color="#10B981"
+        )
+        self.lbl_download_status.pack(side="left", padx=10)
+
         import tkinter as tk
         if self.brand_name == "Gemini":
             self.gemini_hint_bar = ctk.CTkFrame(
                 self,
                 corner_radius=0,
-                fg_color=("#EFF6FF", "#162032"),
-                border_width=0
+                fg_color=("#EFF6FF", "#061121"),
+                border_width=1,
+                border_color=("#BFDBFE", "#162A4A")
             )
             self.gemini_hint_bar.pack(fill="x", padx=0, pady=0)
-            ctk.CTkLabel(
+            self.btn_close_gemini_hint = ctk.CTkButton(
+                self.gemini_hint_bar,
+                text="✕",
+                width=24,
+                height=22,
+                corner_radius=6,
+                fg_color="transparent",
+                hover_color=("#DBEAFE", "#12233E"),
+                text_color=("#1E3A8A", "#7DD3FC"),
+                font=ctk.CTkFont(size=11, weight="bold"),
+                command=lambda: self.gemini_hint_bar.pack_forget()
+            )
+            self.btn_close_gemini_hint.pack(side="right", padx=(4, 8), pady=4)
+            self.lbl_gemini_hint = ctk.CTkLabel(
                 self.gemini_hint_bar,
                 text=(
                     "💡 In some countries, Gemini hides custom MCP in localized UIs — Defrostr locks this tab to English (?hl=en). "
                     "To unlock MCP (no separate Dev Account needed): 1) Use a personal 18+ Google account & turn ON Gemini Apps Activity (⚙️ Settings → Activity)  "
-                    "2) Open 🧪 DevMode above (or 🌐 Open in Browser if signed in there) → ⚙️ Settings → Gemini Apps Developer Mode → + Create new (/mcp URL, Client ID/Secret blank)."
+                    "2) Open DevMode above (or Open in Browser if signed in there) → ⚙️ Settings → Gemini Apps Developer Mode → + Create new (/mcp URL, Client ID/Secret blank)."
                 ),
                 font=ctk.CTkFont(size=11),
                 text_color=("#1E3A8A", "#93C5FD"),
                 anchor="w",
                 justify="left",
-                wraplength=1040,
-            ).pack(side="left", fill="x", expand=True, padx=10, pady=5)
-            ctk.CTkButton(
-                self.gemini_hint_bar,
-                text="✕",
-                width=22,
-                height=20,
-                corner_radius=4,
-                fg_color="transparent",
-                hover_color=("#DBEAFE", "#1E293B"),
-                text_color=("#1E3A8A", "#93C5FD"),
-                font=ctk.CTkFont(size=11, weight="bold"),
-                command=lambda: self.gemini_hint_bar.pack_forget()
-            ).pack(side="right", padx=6, pady=4)
+                wraplength=680,
+            )
+            self.lbl_gemini_hint.pack(side="left", fill="x", expand=True, padx=(10, 4), pady=5)
+            self._gemini_hint_wrap_last = 680
+
+            def _update_gemini_hint_wrap(event):
+                try:
+                    scale = float(self.gemini_hint_bar._get_widget_scaling()) or 1.0
+                except Exception:
+                    scale = 1.0
+                width_px = int(getattr(event, "width", 0) or self.gemini_hint_bar.winfo_width() or 720)
+                avail_logical = max(240, int(width_px / scale) - 56)
+                if abs(avail_logical - self._gemini_hint_wrap_last) >= 8:
+                    self._gemini_hint_wrap_last = avail_logical
+                    self.lbl_gemini_hint.configure(wraplength=avail_logical)
+
+            self._update_gemini_hint_wrap = _update_gemini_hint_wrap
+            self.gemini_hint_bar.bind("<Configure>", self._update_gemini_hint_wrap)
 
         # 2. Native Win32 viewport container (plain tk.Frame without an internal canvas)
         # to ensure zero Z-order collisions with the child WinForms/WebView2 HWND.
+        init_vp_bg = BROWSER_VIEWPORT_BG[0] if ctk.get_appearance_mode().lower() == "light" else BROWSER_VIEWPORT_BG[1]
         self.viewport = tk.Frame(
             self,
-            bg=BROWSER_VIEWPORT_BG[1],
+            bg=init_vp_bg,
             highlightthickness=0,
             bd=0
         )
@@ -689,6 +727,15 @@ class MammouthBrowserFrame(ctk.CTkFrame):
         # Shown once at build time; set_zen_state used to stack a new copy on every toggle.
         if not HAS_WEBVIEW2:
             self._show_fallback_ui()
+
+    def _set_appearance_mode(self, mode_string):
+        super()._set_appearance_mode(mode_string)
+        if hasattr(self, "viewport") and self.viewport:
+            try:
+                is_light = str(mode_string).lower() == "light"
+                self.viewport.configure(bg=BROWSER_VIEWPORT_BG[0] if is_light else BROWSER_VIEWPORT_BG[1])
+            except Exception:
+                pass
 
     def _on_zen_clicked(self):
         if self.zen_toggle_cb:
@@ -728,14 +775,18 @@ class MammouthBrowserFrame(ctk.CTkFrame):
 
         err_msg = _INIT_ERROR or "Microsoft Edge WebView2 Runtime could not be loaded on this system."
         brand = getattr(self, "brand_name", "Mammouth.ai")
+        details = ("Install or repair Microsoft Edge WebView2 Runtime to open this app inside Defrostr."
+                   if self.embedded_only else f"You can still use {brand} in your external browser:")
         ctk.CTkLabel(
             box,
-            text=f"{err_msg}\n\nYou can still easily use {brand} in your external browser:",
+            text=f"{err_msg}\n\n{details}",
             font=ctk.CTkFont(size=12),
             text_color=BROWSER_TEXT_MUTED,
             wraplength=480
         ).pack(pady=(0, 16))
 
+        if self.embedded_only:
+            return
         ctk.CTkButton(
             box,
             text=f"🚀 Open {brand} in Browser",
@@ -884,6 +935,14 @@ class MammouthBrowserFrame(ctk.CTkFrame):
 
             def _on_nav_starting(sender, args):
                 try:
+                    self._doc_generation = int(getattr(self, "_doc_generation", 0)) + 1
+                    self._nav_completed = False
+                    nav_cb = getattr(self, "tab_nav_cb", None)
+                    if callable(nav_cb):
+                        nav_cb()
+                except Exception:
+                    pass
+                try:
                     uri = str(getattr(args, "Uri", "") or "")
                     if uri and not uri.lower().startswith("about:blank"):
                         self._maybe_mark_gemini_auth(uri)
@@ -997,7 +1056,12 @@ class MammouthBrowserFrame(ctk.CTkFrame):
                 or "localhost" in uri_lower
             )
 
-            if not is_auth_or_app and uri.startswith("http"):
+            if getattr(self, "embedded_only", False):
+                if not (is_local_protocol or uri_lower == "about:blank" or uri_lower.startswith(("http://", "https://"))):
+                    args.set_Handled(True)
+                    return
+                # Keep HTTP(S) popups in the embedded profile, including provider sign-in.
+            elif not is_auth_or_app and uri.startswith("http"):
                 args.set_Handled(True)
                 webbrowser.open(uri)
                 return
@@ -1008,7 +1072,7 @@ class MammouthBrowserFrame(ctk.CTkFrame):
             deferral = args.GetDeferral()
 
             popup_form = Form()
-            brand = getattr(self, "brand_name", "Mammouth")
+            brand = getattr(self, "brand_name", "Defrostr")
             popup_form.Text = f"{brand} — Login & Autorisierung"
             popup_form.Width = 620
             popup_form.Height = 720
@@ -1063,6 +1127,12 @@ class MammouthBrowserFrame(ctk.CTkFrame):
                             popup_core.PermissionRequested += _on_popup_permission
                         except Exception:
                             pass
+
+                        if getattr(self, "embedded_only", False):
+                            try:
+                                popup_core.NewWindowRequested += self._on_new_window_requested
+                            except Exception:
+                                pass
 
                         def _on_close_req(cs, ca):
                             popup_form.Close()
@@ -1242,6 +1312,8 @@ class MammouthBrowserFrame(ctk.CTkFrame):
             raw = str(args.get_WebMessageAsJson() or "")
             if not raw:
                 return
+            if len(raw) > MAX_WEB_MESSAGE_CHARS:
+                return  # bound untrusted page input before it is parsed or stored
 
             parsed_data = None
             try:
@@ -1337,13 +1409,16 @@ class MammouthBrowserFrame(ctk.CTkFrame):
             "composer": getattr(self, "composer_selector", ""),
             "send": getattr(self, "send_selector", ""),
             "response": getattr(self, "response_selector", ""),
-        })
+        }, origin=getattr(self, "start_url", "") or "")
 
-    def set_tab_bridge(self, enabled: bool, event_cb: Callable[[dict[str, Any]], None] | None = None):
+    def set_tab_bridge(self, enabled: bool, event_cb: Callable[[dict[str, Any]], None] | None = None,
+                       nav_cb: Callable[[], None] | None = None):
         """Enable/disable the page bridge. UI thread. Disabling makes the host ignore bridge events."""
         self.tab_bridge_enabled = bool(enabled)
         if event_cb is not None:
             self.tab_event_cb = event_cb
+        if nav_cb is not None:
+            self.tab_nav_cb = nav_cb
         if not self.tab_bridge_enabled or not self.is_embedded or not self.edge or self._tab_bridge_registered:
             return
         try:
@@ -1364,9 +1439,29 @@ class MammouthBrowserFrame(ctk.CTkFrame):
         except Exception:
             pass
 
-    def tab_bridge_command(self, command: dict[str, Any]) -> bool:
-        """Run one bridge command in the page. UI thread. False if the WebView is not ready."""
+    def tab_outbound_allowed(self, gen: int | None = None) -> bool:
+        """UI thread. True only if the tab sits on its own (secure) start origin, has finished loading, and - if a
+        generation is given - is still on the document generation the caller prepared for. Fail closed otherwise."""
         if not HAS_WEBVIEW2 or not self.is_embedded or not self.edge or not getattr(self, "tab_bridge_enabled", False):
+            return False
+        if not getattr(self, "_nav_completed", False):
+            return False
+        if gen is not None and int(gen) != int(getattr(self, "_doc_generation", 0)):
+            return False
+        return _is_tab_bridge_origin(self.current_source(), getattr(self, "start_url", None))
+
+    def nav_generation(self) -> int:
+        return int(getattr(self, "_doc_generation", 0))
+
+    def tab_bridge_command(self, command: dict[str, Any], gen: int | None = None) -> bool:
+        """Run one bridge command in the page. UI thread. False = not executed (not ready, wrong origin, navigated)."""
+        op = str(command.get("op") or "") if isinstance(command, dict) else ""
+        if op != "ping" or gen is not None:
+            if not self.tab_outbound_allowed(gen):
+                return False
+        elif not HAS_WEBVIEW2 or not self.is_embedded or not self.edge or not getattr(self, "tab_bridge_enabled", False):
+            return False
+        elif not _is_tab_bridge_origin(self.current_source(), getattr(self, "start_url", None)):
             return False
         try:
             core = self.edge.webview.CoreWebView2
@@ -1377,9 +1472,10 @@ class MammouthBrowserFrame(ctk.CTkFrame):
         except Exception:
             return False
 
-    def cdp_insert_text(self, text: str):
-        """Start a trusted DevTools 'Input.insertText' into the focused element. UI thread; returns the Task or None."""
-        if not HAS_WEBVIEW2 or not self.is_embedded or not self.edge:
+    def cdp_insert_text(self, text: str, gen: int | None = None):
+        """Start a trusted DevTools 'Input.insertText' into the focused element. UI thread; returns the Task or None.
+        Refuses (None) unless the tab is on its own origin, finished loading and on the expected document generation."""
+        if not self.tab_outbound_allowed(gen):
             return None
         try:
             core = self.edge.webview.CoreWebView2
@@ -2039,7 +2135,7 @@ class MammouthBrowserFrame(ctk.CTkFrame):
 
     def _prompt_save_file(self, initial_dir: str, suggested_name: str) -> str | None:
         """Prompts the user with native SaveFileDialog. Returns chosen file path or None if cancelled."""
-        brand = getattr(self, "brand_name", "Mammouth")
+        brand = getattr(self, "brand_name", "Defrostr")
         return _native_save_file_dialog(
             initial_dir=initial_dir,
             default_name=suggested_name,
@@ -2137,5 +2233,9 @@ class MammouthBrowserFrame(ctk.CTkFrame):
                     deferral.Complete()
                 except Exception:
                     pass
+
+
+# Backward-compatibility alias for older imports and tests
+MammouthBrowserFrame = DefrostrBrowserFrame
 
 

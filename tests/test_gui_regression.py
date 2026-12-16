@@ -232,20 +232,21 @@ class TestTaskSchedulerGuiRegression(unittest.TestCase):
             self.assertFalse(is_global_hotkey_registered())
 
     def test_theme_palette_constants(self):
-        """Verify Mammouth AI brand theme palette constants are defined."""
+        """Verify Defrostr OLED Cryo-Ember theme palette constants are defined."""
         from gui import THEME_BG, THEME_HEADER_BG, THEME_CARD_BG, THEME_ACCENT, THEME_SUCCESS
 
-        self.assertEqual(THEME_BG, ("#F2EBE1", "#242428"))
-        self.assertEqual(THEME_HEADER_BG, ("#EDE3D4", "#1E1E22"))
-        self.assertEqual(THEME_CARD_BG, ("#FCFAF7", "#2F2F33"))
-        self.assertEqual(THEME_ACCENT, ("#9F6C45", "#B88557"))
-        self.assertEqual(THEME_SUCCESS, ("#2E7D32", "#10B981"))
+        self.assertEqual(THEME_BG, ("#F2F5FA", "#000000"))
+        self.assertEqual(THEME_HEADER_BG, ("#E9EFF7", "#05070B"))
+        self.assertEqual(THEME_CARD_BG, ("#FFFFFF", "#0A0D14"))
+        self.assertEqual(THEME_ACCENT, ("#0284C7", "#0EA5E9"))
+        self.assertEqual(THEME_SUCCESS, ("#059669", "#10B981"))
 
     def test_memory_vault_gui_methods(self):
-        """Verify MammouthControlCenter contains Memory Vault methods and handlers."""
-        from gui import MammouthControlCenter
+        """Verify DefrostrControlCenter contains Memory Vault methods and handlers."""
+        from gui import DefrostrControlCenter, MammouthControlCenter
 
-        app = MammouthControlCenter.__new__(MammouthControlCenter)
+        self.assertIs(MammouthControlCenter, DefrostrControlCenter)
+        app = DefrostrControlCenter.__new__(DefrostrControlCenter)
         self.assertTrue(hasattr(app, "_setup_memory_tab"))
         self.assertTrue(hasattr(app, "_refresh_memory_list"))
         self.assertTrue(hasattr(app, "_render_memory_cards"))
@@ -336,7 +337,7 @@ class TestGuiStartupAndSchedulerTasksRegression(unittest.TestCase):
             mock_msgbox = MagicMock()
 
             with patch.object(gui, "BASE_DIR", Path(tmpdir)), \
-                 patch.object(gui, "MammouthControlCenter", side_effect=RuntimeError("Fatal startup boom")), \
+                 patch.object(gui, "DefrostrControlCenter", side_effect=RuntimeError("Fatal startup boom")), \
                  patch("tkinter.Tk", mock_tk), \
                  patch("tkinter.messagebox.showerror", mock_msgbox), \
                  patch("os._exit") as mock_exit:

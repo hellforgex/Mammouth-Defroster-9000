@@ -1,1 +1,1 @@
-# Mammouth MCP Modules Package
+# Defrostr MCP Modules Package

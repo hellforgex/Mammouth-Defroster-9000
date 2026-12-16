@@ -62,18 +62,15 @@ def test_helpful_sandbox_violation_error(tmp_path, monkeypatch):
 
 
 def test_schema_budget_status_non_contradictory():
-    """Verify that defroster_catalog returns a non-contradictory schema budget message."""
-    # Test mammouth_safe
-    res_safe = defroster_catalog(switch_profile="mammouth_safe")
-    safe_info = res_safe["active_tool_profile"]
-    assert "Safe" in safe_info["schema_budget_status"]
-    assert "7,719" in safe_info["schema_budget_status"]
-    assert "< 3,000" not in safe_info["schema_budget_status"]
+    """v0.9.6: no hardcoded budget/warning text; detailed=true reports the runtime estimate of the real tool list."""
+    for profile in ("mammouth_safe", "developer"):
+        res = defroster_catalog(switch_profile=profile)
+        assert "schema_budget_status" not in res["active_tool_profile"]
+        assert "token_estimate" not in res["active_tool_profile"]  # default call stays small
+        text = str(res)
+        assert "exceeds platform limit" not in text and "7,719" not in text
 
-    # Test developer streamlined budget (~3,810 tokens)
-    res_dev = defroster_catalog(switch_profile="developer")
-    dev_info = res_dev["active_tool_profile"]
-    assert "Safe" in dev_info["schema_budget_status"]
-    assert "3,810" in dev_info["schema_budget_status"]
-    assert "7,719" in dev_info["schema_budget_status"]
-    assert "< 3,000" not in dev_info["schema_budget_status"]
+        detailed = defroster_catalog(detailed=True)
+        est = detailed["active_tool_profile"]["token_estimate"]
+        assert isinstance(est, int) and est > 0
+        assert "exceeds platform limit" not in str(detailed)

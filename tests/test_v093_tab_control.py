@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import unittest
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -38,6 +39,8 @@ class FakePage:
         self.url = url
         self.fail_prepare = fail_prepare
         self.submitted_texts = []
+        self.doc = "d0c" + uuid.uuid4().hex[:13]   # document id the bridge would report
+        self.gen = 1                                # host navigation generation
 
 
 class FakeHost:
@@ -57,7 +60,8 @@ class FakeHost:
         return self.pages[target]
 
     def _emit(self, target, event, delay=0.01):
-        event = dict(event, type="df_tab", v=1)
+        page = self.pages.get(target)
+        event = dict(event, type="df_tab", v=1, doc=page.doc if page else "")
         t = threading.Timer(delay, self.hub.on_bridge_event, (target, event))
         t.daemon = True
         t.start()
@@ -79,9 +83,17 @@ class FakeHost:
         self._emit(target, {"ev": "ready", "busy": False, "login": page.login, "composer": not page.login})
         return True, ""
 
-    def bridge_command(self, target, command):
+    def nav_generation(self, target):
+        page = self.pages.get(target)
+        return page.gen if page else None
+
+    def bridge_command(self, target, command, gen=None, deadline=None):
         page = self.pages.get(target)
         if page is None:
+            return False
+        if gen is not None and gen != page.gen:
+            return False
+        if deadline is not None and time.monotonic() > deadline:
             return False
         self.commands.append((target, dict(command)))
         op, rid = command.get("op"), command.get("rid")
@@ -100,14 +112,14 @@ class FakeHost:
                 self.max_inflight = max(self.max_inflight, self.inflight)
                 self.order.append(command.get("text"))
             page.submitted_texts.append(command.get("text"))
-            self._emit(target, {"ev": "submitted", "rid": rid, "ok": True})
+            self._emit(target, {"ev": "submitted", "rid": rid, "ok": True, "confirmed": True})
             self._emit(target, {"ev": "started", "rid": rid}, delay=0.02)
             if not page.never_done:
                 def _done():
                     with self._lock:
                         self.inflight -= 1
                     page.history.append(page.answer)
-                    self.hub.on_bridge_event(target, {"type": "df_tab", "ev": "done", "rid": rid,
+                    self.hub.on_bridge_event(target, {"type": "df_tab", "v": 1, "doc": page.doc, "ev": "done", "rid": rid,
                                                       "text": page.answer, "title": "Conversation"})
                 timer = threading.Timer(0.08, _done)
                 timer.daemon = True
@@ -117,7 +129,10 @@ class FakeHost:
             self._emit(target, {"ev": "snapshot", "rid": rid, "messages": page.history[-n:], "title": "Conv <b>", "busy": False})
         return True
 
-    def insert_text(self, target, text, timeout):
+    def insert_text(self, target, text, timeout, gen=None, deadline=None):
+        page = self.pages.get(target)
+        if page is None or (gen is not None and gen != page.gen):
+            return False
         self.inserted.append((target, text))
         return True
 
@@ -329,7 +344,7 @@ class TestTabControlCore(_FastTimeouts):
         page = self.host.add("gemini_web", url="https://accounts.google.com/signin/v2")
         # simulate a tab whose bridge never reports (other origin -> messages dropped by the origin check)
         self.host.prepare_tab = lambda target, switch_tab, timeout: (self.host.opened.add(target) or True, "")
-        self.host.bridge_command = lambda target, command: True
+        self.host.bridge_command = lambda target, command, gen=None, deadline=None: True
         res = self.hub.tab_send("gemini_web", "hi", wait=True, timeout_s=30)
         self.assertEqual(res["error_code"], "not_logged_in")
         self.assertTrue(page)
@@ -391,7 +406,8 @@ class TestTabControlCore(_FastTimeouts):
         res = self.hub.relay("chatgpt_web", "claude_web", template="Review:\n{answer}", wait=True, timeout_s=10)
         self.assertEqual(res["status"], "success", res)
         self.assertEqual(res["relayed_from"], "chatgpt_web")
-        self.assertEqual(self.host.pages["claude_web"].submitted_texts, ["Review:\nDraft answer {0}"])
+        self.assertEqual(self.host.pages["claude_web"].submitted_texts,
+                         ["Review:\n" + tc.wrap_untrusted_relay("Draft answer {0}", "chatgpt_web")])
         src.history = []
         empty = self.hub.relay("chatgpt_web", "claude_web")
         self.assertEqual(empty["error_code"], "no_answer")
@@ -458,7 +474,10 @@ class TestBridgeOriginCheck(unittest.TestCase):
         cb.assert_not_called()
 
     def test_frame_commands_need_enabled_bridge(self):
-        frame = SimpleNamespace(is_embedded=True, edge=MagicMock(), tab_bridge_enabled=False)
+        frame = SimpleNamespace(is_embedded=True, edge=MagicMock(), tab_bridge_enabled=False, _nav_completed=True,
+                                _doc_generation=0, start_url="https://claude.ai",
+                                current_source=lambda: "https://claude.ai/chat/1")
+        frame.tab_outbound_allowed = lambda gen=None: eb.MammouthBrowserFrame.tab_outbound_allowed(frame, gen)
         with patch.object(eb, "HAS_WEBVIEW2", True):
             self.assertFalse(eb.MammouthBrowserFrame.tab_bridge_command(frame, {"op": "ping"}))
             frame.tab_bridge_enabled = True
@@ -507,7 +526,9 @@ class TestServerTools(unittest.TestCase):
         with patch("server.load_config", return_value=self._cfg(False)):
             with self.assertRaises(PermissionError):
                 asyncio.run(gated())
-        with patch("server.load_config", return_value=self._cfg(True)):
+        enabled_cfg = self._cfg(True)
+        enabled_cfg["server"]["tool_profile"] = "automation"   # the tab tools are not part of mammouth_safe
+        with patch("server.load_config", return_value=enabled_cfg):
             res = asyncio.run(gated())
         self.assertEqual(res["tabs"], [])  # no desktop window attached -> empty list with note
 

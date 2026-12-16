@@ -1,5 +1,5 @@
 """
-Mammouth Defroster 9000 - Global Hotkey Module
+Defrostr - Global Hotkey Module
 Provides system-wide keyboard shortcuts (e.g. Ctrl+Shift+M, Ctrl+Shift+Space, Ctrl+Shift+K)
 using native Win32 RegisterHotKey.
 Runs on dedicated STA background threads with standard Windows message pumps.

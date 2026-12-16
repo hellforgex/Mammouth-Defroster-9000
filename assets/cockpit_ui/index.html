@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-mode="full">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Defrostr Cockpit</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Left Navigation Rail (always visible in both full & AI-tab rail modes) -->
+    <aside id="rail" class="rail" aria-label="Primary Navigation">
+      <div class="rail-header">
+        <div class="brand">
+          <div class="brand-mark" title="Defrostr">
+            <img id="brand-logo-img" class="brand-img" src="./brand-icon.png" alt="Defrostr" />
+          </div>
+          <div class="brand-meta">
+            <div class="brand-title-row">
+              <span class="brand-name">Defrostr</span>
+              <span id="version-badge" class="pill pill-version">v0.9.7</span>
+            </div>
+            <div class="brand-status">
+              <span id="rail-status-dot" class="dot dot-red"></span>
+              <span id="rail-status-text">Offline</span>
+            </div>
+          </div>
+        </div>
+        <button id="btn-collapse-rail" class="icon-btn" title="Collapse sidebar" aria-label="Collapse sidebar">
+          <svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+        </button>
+      </div>
+
+      <button id="btn-cmd-palette" class="cmd-trigger" title="Open Command Palette (Ctrl+K)">
+        <span class="cmd-trigger-left">
+          <svg class="svg-ico cmd-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg>
+          <span class="rail-label">Command Palette</span>
+        </span>
+        <kbd class="kbd rail-label">Ctrl+K</kbd>
+      </button>
+
+      <div class="rail-scroll">
+        <div class="rail-section-label rail-label">COCKPIT</div>
+        <nav class="rail-group" id="cockpit-nav">
+          <button class="nav-item active" data-nav="overview" title="Overview &amp; Clients">
+            <span class="nav-ico">
+              <svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+            </span>
+            <span class="rail-label">Overview &amp; Clients</span>
+          </button>
+          <button class="nav-item" data-nav="workspace" title="Workspace (Kanban, Scheduler, Memory, Prompts)">
+            <span class="nav-ico">
+              <svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="3" rx="1.5"/><rect width="7" height="7" x="14" y="14" rx="1.5"/><rect width="7" height="7" x="3" y="14" rx="1.5"/></svg>
+            </span>
+            <span class="rail-label">Workspace</span>
+            <span id="nav-workspace-badge" class="nav-badge rail-label hidden">0</span>
+          </button>
+          <button class="nav-item" data-nav="tools" title="MCP Tools, CLI Agents &amp; SSH Fleet">
+            <span class="nav-ico">
+              <svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+            </span>
+            <span class="rail-label">Tools &amp; CLI</span>
+          </button>
+          <button class="nav-item" data-nav="settings" title="Security, Network, UI &amp; Agent Hub">
+            <span class="nav-ico">
+              <svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+            </span>
+            <span class="rail-label">Security &amp; Settings</span>
+          </button>
+        </nav>
+
+        <div class="rail-section-label rail-label" style="margin-top: 16px;">AI CHATS &amp; WEB APPS</div>
+        <nav class="rail-group" id="ai-nav"></nav>
+      </div>
+
+      <div class="rail-footer">
+        <div class="rail-footer-row rail-label">
+          <button id="btn-rail-console" class="ghost-btn compact" title="Toggle Live Console">
+            <span class="btn-inner-flex">
+              <svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
+              <span>Console</span>
+            </span>
+            <span id="log-count-pill" class="pill pill-muted">0</span>
+          </button>
+          <button id="btn-rail-zen" class="ghost-btn compact" title="Toggle Zen Mode">
+            <span class="btn-inner-flex">
+              <svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+              <span>Zen</span>
+            </span>
+          </button>
+        </div>
+        <button id="btn-rail-server" class="primary-btn full-width rail-power-btn" title="Start / Stop MCP Server">
+          <span class="power-dot"></span>
+          <span id="rail-server-label" class="rail-label">Start Server</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Cockpit Workspace (hidden cleanly when data-mode="rail") -->
+    <main id="main-workspace" class="main-workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="view-title" class="view-title">Overview &amp; Clients</h1>
+          <span class="topbar-sep">/</span>
+          <span id="view-subtitle" class="view-subtitle">MCP Bridge, Tunnels &amp; 1-Click Client Setup</span>
+        </div>
+        <div class="topbar-right">
+          <button id="topbar-endpoint-pill" class="endpoint-pill" type="button" title="Click to copy active MCP endpoint">
+            <span id="topbar-tunnel-dot" class="dot dot-amber"></span>
+            <span id="topbar-endpoint-url" class="mono">http://127.0.0.1:8742/mcp</span>
+            <svg class="svg-ico endpoint-copy-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+          </button>
+          <div class="select-wrap" title="Active MCP Tool Profile">
+            <select id="topbar-profile-select" class="select-compact"></select>
+          </div>
+          <button id="btn-topbar-screenshot" class="ghost-btn" title="Capture Screen Copilot">
+            <svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>
+            <span>Screen</span>
+          </button>
+          <button id="btn-topbar-theme" class="icon-btn theme-btn" title="Toggle Dark/Light theme" aria-label="Toggle Dark/Light theme">
+            <svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          </button>
+          <button id="btn-topbar-server" class="primary-btn server-cta">Start Server</button>
+        </div>
+      </header>
+
+      <div id="view-container" class="view-container"></div>
+
+      <!-- Collapsible Bottom Console Drawer -->
+      <section id="console-drawer" class="console-drawer collapsed" aria-label="Live Console">
+        <div class="console-bar">
+          <div class="console-bar-left">
+            <button id="btn-toggle-console" class="ghost-btn compact">
+              <svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
+              <strong>Live Console</strong>
+              <span id="console-drawer-count" class="pill pill-muted">0</span>
+            </button>
+            <div class="chip-row" id="console-filters">
+              <button class="chip active" data-log-filter="ALL">All</button>
+              <button class="chip" data-log-filter="AUTH">Auth / OAuth</button>
+              <button class="chip" data-log-filter="MCP">MCP / Tool</button>
+              <button class="chip" data-log-filter="ERROR">Errors</button>
+            </div>
+          </div>
+          <div class="console-bar-right">
+            <button id="btn-copy-logs" class="ghost-btn compact">Copy</button>
+            <button id="btn-clear-logs" class="ghost-btn compact">Clear</button>
+          </div>
+        </div>
+        <div id="console-output" class="console-output"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Global Command Palette Modal (Ctrl+K) -->
+  <div id="palette-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Command Palette">
+    <div class="palette-box">
+      <div class="palette-input-wrap">
+        <svg class="svg-ico palette-search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <input id="palette-input" type="text" placeholder="Jump to view, AI chat, client sync, or action..." autocomplete="off" />
+        <kbd class="kbd">Esc</kbd>
+      </div>
+      <div id="palette-list" class="palette-list"></div>
+    </div>
+  </div>
+
+  <!-- Generic Modal Dialog -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3 id="modal-title">Details</h3>
+        <button id="btn-modal-close" class="icon-btn" aria-label="Close modal">
+          <svg class="svg-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-footer" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -44,15 +44,15 @@ class TestClaudeWebAppIntegrationV081(unittest.TestCase):
 
     def test_version_alignment_v081(self):
         """Verify version strings across gui, server, pyproject, build script, and README match current version."""
-        self.assertEqual(gui.APP_VERSION, "v0.9.3")
-        self.assertIn("v0.9.3", server.mcp.instructions or "")
+        self.assertEqual(gui.APP_VERSION, "v0.9.7")
+        self.assertIn("v0.9.7", server.mcp.instructions or "")
 
         pyproject = (SRC_DIR / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.9.3"', pyproject)
+        self.assertIn('version = "0.9.7"', pyproject)
 
         build_bat = (SRC_DIR / "build.bat").read_text(encoding="utf-8")
-        self.assertIn("MammouthDefroster9000-v0.9.3-windows-x64.zip", build_bat)
-        self.assertIn("MammouthDefroster9000-v0.9.3", build_bat)
+        self.assertIn("Defrostr-v0.9.7-windows-x64.zip", build_bat)
+        self.assertIn("Defrostr-v0.9.7", build_bat)
         self.assertNotIn("MammouthDefroster9000-v0.8.0", build_bat)
 
     def test_config_defaults_include_claude_browser(self):
@@ -272,7 +272,7 @@ class TestClaudeWebAppIntegrationV081(unittest.TestCase):
             )
             self.assertEqual(r_tools.status_code, 200)
             tool_names = [t["name"] for t in r_tools.json()["result"]["tools"]]
-            self.assertEqual(len(tool_names), 48)
+            self.assertEqual(len(tool_names), 49)
             self.assertIn("claude_code", tool_names)
 
 

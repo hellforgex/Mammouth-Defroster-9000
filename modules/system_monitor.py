@@ -453,7 +453,8 @@ def system_event_logs(
     count: int = 10,
     event_id: int | None = None,
     provider_name: str | None = None,
-    pattern: str | None = None
+    pattern: str | None = None,
+    max_message_chars: int = 400
 ) -> list[dict[str, Any]]:
     """Query Windows Event Logs or discover available event log channels.
 
@@ -465,14 +466,34 @@ def system_event_logs(
         event_id: Optional Event ID filter.
         provider_name: Optional provider filter.
         pattern: Optional channel wildcard filter for action='list_channels'.
+        max_message_chars: Cut each event message to this many characters (default 400, 0 = full text).
+            Cut messages carry MessageTruncated=true and MessageChars (the full length).
     """
     if str(action or "query").strip().lower() == "list_channels":
         return system_list_event_channels(pattern=pattern, limit=count or 50)
-    return system_get_event_logs(
+    events = system_get_event_logs(
         log_name=log_name,
         entry_type=entry_type,
         count=count,
         event_id=event_id,
         provider_name=provider_name,
     )
+    return limit_event_messages(events, max_message_chars)
+
+
+def limit_event_messages(events: Any, max_chars: Any) -> Any:
+    """v0.9.6: shorten long event messages, always marking the cut (never silent)."""
+    try:
+        limit = int(max_chars)
+    except (TypeError, ValueError):
+        limit = 400
+    if limit <= 0 or not isinstance(events, list):
+        return events
+    for event in events:
+        msg = event.get("Message") if isinstance(event, dict) else None
+        if isinstance(msg, str) and len(msg) > limit:
+            event["MessageChars"] = len(msg)
+            event["MessageTruncated"] = True
+            event["Message"] = msg[:limit].rstrip() + "…"
+    return events
 

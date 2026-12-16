@@ -17,7 +17,7 @@ import base64
 import logging
 import sqlite3
 
-logger = logging.getLogger("mammouth.server")
+logger = logging.getLogger("defrostr.server")
 import urllib.parse
 import subprocess
 import threading
@@ -63,7 +63,15 @@ except ImportError:
             create_base_app
         )
 
-from config import load_config, save_config, _encrypt_dpapi, _decrypt_dpapi, TOOL_PROFILES
+from config import (
+    load_config,
+    save_config,
+    _encrypt_dpapi,
+    _decrypt_dpapi,
+    TOOL_PROFILES,
+    normalize_extra_oauth_redirect_hosts,
+)
+import result_diet as _result_diet
 
 # Import modular capabilities
 from modules.memory import memory_save_clean, memory_recall_clean, memory_delete_clean
@@ -98,6 +106,7 @@ from modules.screen_capture import (
 from modules.workspace_indexer import workspace_code_search
 from modules.smart_clipboard import clipboard_manage
 from modules.web_tools import web_fetch
+from modules.unreal_viewport import unreal_viewport
 from modules.browser_agent import (
     browser_navigate,
     browser_inspect,
@@ -137,8 +146,8 @@ from modules.google_drive import (
 # Initialize FastMCP Server with streamlined 42-tool capability surface
 mcp = FastMCP(
     name="Defrostr",
-    instructions="""Defrostr (v0.9.3): Streamlined Windows Cockpit & Tool Hub for ChatGPT, Claude, Gemini, Mammouth.ai, and self-hosted agent web UIs (Agent Hub).
-Core capabilities (48 consolidated tools total across all 17 modules):
+    instructions="""Defrostr (v0.9.7): Streamlined Windows Cockpit & Tool Hub for ChatGPT, Claude, Gemini, Mammouth.ai, and self-hosted agent web UIs (Agent Hub).
+Core capabilities (49 consolidated tools total across all 18 modules):
 - Files & Code Search: 'file_read', 'file_write', 'file_replace_chunk', 'file_search_text', 'directory_list', 'workspace_code_search'
 - Shell & Apps: 'powershell_exec' (PowerShell/CMD), 'desktop_open', 'process_manage'
 - Desktop Vision & Input: 'screen_capture', 'screen_windows', 'desktop_get_screen_info', 'desktop_mouse', 'desktop_keyboard'
@@ -155,15 +164,75 @@ Write scripts via 'file_write' and run them locally via 'powershell_exec' ($0 co
 )
 
 
-def require_module(mod_name: str):
-    """Tool-level authorization check against dynamic module configuration."""
+_ALWAYS_ALLOWED_TOOLS = ("defroster_catalog", "defroster_health_check", "defroster_execute_tool")
+
+
+def _selected_tools(cfg):
+    value = cfg.get("server", {}).get("tool_allowlist")
+    if value is None:
+        return None
+    if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
+        return frozenset()
+    return frozenset(value)
+
+
+def _selection_allows_tool(name, cfg):
+    allowed = _selected_tools(cfg)
+    if allowed is None:
+        return True
+    if name not in allowed or not _profile_allows_tool(name, cfg):
+        return False
+    module = _DEFROSTER_TOOL_TO_MODULE.get(name)
+    return module == "core" or bool(module and cfg.get("modules", {}).get(module, {}).get("enabled", False))
+
+
+def get_tool_picker_items():
+    """Canonical tool names and modules for the local GUI."""
+    return sorted(_DEFROSTER_TOOL_TO_MODULE.items(), key=lambda item: (item[1], item[0]))
+
+
+def _profile_allows_tool(tool_name: str, cfg: dict) -> bool:
+    """True if the active tool profile permits calling `tool_name` (same rule for advertising and dispatch)."""
+    if tool_name in _ALWAYS_ALLOWED_TOOLS:
+        return True
+    profile_key = str(cfg.get("server", {}).get("tool_profile", "mammouth_safe")).strip().lower()
+    if profile_key == "all":
+        return True
+    if profile_key == "custom":
+        mod = _DEFROSTER_TOOL_TO_MODULE.get(tool_name, "")
+        return bool(cfg.get("modules", {}).get(mod, {}).get("enabled", True))
+    profile_info = TOOL_PROFILES.get(profile_key, TOOL_PROFILES["mammouth_safe"])
+    return tool_name in set(profile_info.get("tools", []))
+
+
+# Modules whose tools are refused on DIRECT calls when the active profile does not list them. Other modules keep the
+# documented v0.7.2 behaviour (profiles only control which tools are advertised; unadvertised tools stay callable)
+# unless `server.enforce_profile_on_direct_calls` is true, which applies the profile to every module.
+_PROFILE_ENFORCED_MODULES = frozenset({"tab_control"})
+
+
+def _authorize_tool_call(tool_name: str, mod_name: str) -> None:
+    """Central authorization for every tool call (direct MCP call and defroster_execute_tool alike).
+
+    Fails closed: the module must be enabled; for profile-enforced modules (or all modules when
+    `server.enforce_profile_on_direct_calls` is set) the active tool profile must also contain the tool.
+    Advertising (list_tools) is only a hint for clients; this check is what actually gates execution."""
+    cfg = load_config()
+    if not cfg.get("modules", {}).get(mod_name, {}).get("enabled", False):
+        raise PermissionError(f"Tool '{tool_name}' is disabled because module '{mod_name}' is currently turned off.")
+    enforce_all = bool(cfg.get("server", {}).get("enforce_profile_on_direct_calls", False))
+    if (enforce_all or mod_name in _PROFILE_ENFORCED_MODULES) and not _profile_allows_tool(tool_name, cfg):
+        raise PermissionError(f"Tool '{tool_name}' is not available in the active tool profile.")
+
+
+def require_module(mod_name: str, tool_name: str | None = None):
+    """Tool-level authorization check against dynamic module configuration and the active tool profile."""
     def decorator(fn):
+        name = tool_name or fn.__name__
+
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
-            cfg = load_config()
-            enabled = cfg.get("modules", {}).get(mod_name, {}).get("enabled", False)
-            if not enabled:
-                raise PermissionError(f"Tool '{fn.__name__}' is disabled because module '{mod_name}' is currently turned off.")
+            _authorize_tool_call(name, mod_name)
             res = fn(*args, **kwargs)
             # Ensure empty lists emit valid TextContent to prevent MCP client IndexError crashes
             if isinstance(res, list) and len(res) == 0:
@@ -424,14 +493,14 @@ def task_schedule_get_presets() -> list[dict[str, Any]]:
 # Tools block in a worker thread (never on the event loop) and fail closed without the desktop window.
 # ==========================================
 
-def require_module_async(mod_name: str):
-    """Async variant of require_module for coroutine tools."""
+def require_module_async(mod_name: str, tool_name: str | None = None):
+    """Async variant of require_module for coroutine tools (same central module + profile check)."""
     def decorator(fn):
+        name = tool_name or fn.__name__
+
         @functools.wraps(fn)
         async def wrapper(*args, **kwargs):
-            cfg = load_config()
-            if not cfg.get("modules", {}).get(mod_name, {}).get("enabled", False):
-                raise PermissionError(f"Tool '{fn.__name__}' is disabled because module '{mod_name}' is currently turned off.")
+            _authorize_tool_call(name, mod_name)
             return await fn(*args, **kwargs)
         return wrapper
     return decorator
@@ -442,19 +511,22 @@ async def tabs_list() -> dict[str, Any]:
     return await asyncio.to_thread(_tab_control.tabs_list)
 
 
-async def tab_send(target: str, prompt: str, wait: bool = False, timeout_s: int = 300, request_id: str | None = None) -> dict[str, Any]:
-    """Send a prompt to a chat tab (chatgpt_web|claude_web|gemini_web|mammouth_web|agent_web[:id]); wait=true returns the answer; same request_id = same request."""
-    return await asyncio.to_thread(_tab_control.tab_send, target, prompt, wait, timeout_s, request_id)
+async def tab_send(target: str, prompt: str, wait: bool = False, timeout_s: int = 300, request_id: str | None = None, max_chars: int | None = None) -> dict[str, Any]:
+    """Send a prompt to a chat tab (chatgpt_web|claude_web|gemini_web|mammouth_web|agent_web[:id]); wait=true returns the answer; same request_id = same request. max_chars limits the returned answer text (reports truncated)."""
+    res = await asyncio.to_thread(_tab_control.tab_send, target, prompt, wait, timeout_s, request_id)
+    return _tab_control.limit_answer_chars(res, max_chars)
 
 
-async def tab_wait_response(request_id: str | None = None, target: str | None = None, timeout_s: int = 300) -> dict[str, Any]:
-    """Wait for the answer of a sent prompt (request_id, or latest prompt of target)."""
-    return await asyncio.to_thread(_tab_control.tab_wait_response, request_id, target, timeout_s)
+async def tab_wait_response(request_id: str | None = None, target: str | None = None, timeout_s: int = 300, max_chars: int | None = None) -> dict[str, Any]:
+    """Wait for the answer of a sent prompt (request_id, or latest prompt of target). max_chars limits the answer text (reports truncated)."""
+    res = await asyncio.to_thread(_tab_control.tab_wait_response, request_id, target, timeout_s)
+    return _tab_control.limit_answer_chars(res, max_chars)
 
 
-async def tab_read(target: str, last_n: int = 1) -> dict[str, Any]:
-    """Read the last N answers (1-20) and the conversation title of a chat tab."""
-    return await asyncio.to_thread(_tab_control.tab_read, target, last_n)
+async def tab_read(target: str, last_n: int = 1, max_chars: int | None = None) -> dict[str, Any]:
+    """Read the last N answers (1-20) and the conversation title of a chat tab. max_chars limits each answer text (reports truncated)."""
+    res = await asyncio.to_thread(_tab_control.tab_read, target, last_n)
+    return _tab_control.limit_answer_chars(res, max_chars)
 
 
 async def broadcast(targets: list[str], prompt: str, wait: bool = False, timeout_s: int = 300) -> dict[str, Any]:
@@ -573,9 +645,9 @@ _DEFROSTER_MODULE_CATALOG: dict[str, dict[str, Any]] = {
     "tasks": {
         "module": "tasks_kanban",
         "title": "Local Kanban Task Board",
-        "description": "Track local project tasks and status in SQLite Kanban storage.",
+        "description": "Track project and chat tasks in SQLite Kanban storage.",
         "tools": [
-            {"name": "task_board", "desc": "List, create, update, or delete local Kanban tasks."}
+            {"name": "task_board", "desc": "List/get/create/update/delete Kanban tasks."}
         ]
     },
     "workspace": {
@@ -618,6 +690,14 @@ _DEFROSTER_MODULE_CATALOG: dict[str, dict[str, Any]] = {
         "description": "Fetch public web page text/markdown or inspect HTTP status safely.",
         "tools": [
             {"name": "web_fetch", "desc": "Fetch public URL readable content or check HTTP status (SSRF shielded)."}
+        ]
+    },
+    "unreal": {
+        "module": "unreal_viewport",
+        "title": "Unreal Engine Viewport Awareness",
+        "description": "What the user sees in the running Unreal Editor (ViewportContext plugin, loopback only).",
+        "tools": [
+            {"name": "unreal_viewport", "desc": "Camera, crosshair target, selection, visible actors, warnings and viewport screenshot."}
         ]
     },
     "chat_tabs": {
@@ -732,7 +812,7 @@ def defroster_health_check() -> dict[str, Any]:
         "id": active_profile_key,
         "name": prof_info.get("name", "Unknown"),
         "promoted_tools_count": len(prof_info.get("tools", [])),
-        "token_estimate": prof_info.get("token_estimate", 0)
+        "token_estimate": runtime_token_estimate(active_profile_key)
     }
 
     duration_ms = round((time.perf_counter() - t0) * 1000)
@@ -778,7 +858,7 @@ def defroster_catalog(
     detailed: bool = False,
     ctx: Context | None = None
 ) -> dict[str, Any]:
-    """Mammouth Defroster Core Skill Directory & Capability Router (defrost / defroster main hub).
+    """Defrostr Core Skill Directory & Capability Router (defrostr main hub).
 
     Lists Defroster tools by category, reports active tool profile, promoted tools, and schemas.
     Differentiates clearly between:
@@ -810,9 +890,9 @@ def defroster_catalog(
             except Exception as notif_err:
                 logger.debug(f"Tool list change broadcast notice: {notif_err}")
 
-            profile_switch_msg = f"Tool profile successfully switched to '{target_p}' ({TOOL_PROFILES[target_p]['name']})."
+            profile_switch_msg = f"Switched to '{target_p}'."
             if tools_auto_refreshed:
-                profile_switch_msg += " Sent tools/list_changed notification: connected client will auto-refresh active tools."
+                profile_switch_msg += " tools/list_changed sent."
         else:
             profile_switch_msg = f"Unknown profile '{switch_profile}'. Available: {list(TOOL_PROFILES.keys())}"
 
@@ -824,6 +904,8 @@ def defroster_catalog(
     # Single tool schema request (on-demand machine-readable inspection)
     if tool_schema:
         target_tool = str(tool_schema).strip()
+        if not _selection_allows_tool(target_tool, cfg):
+            return {"status": "not_found", "tool_name": target_tool}
         schema_def = _extract_tool_schema_def(target_tool)
         target_cat = None
         target_mod = _DEFROSTER_TOOL_TO_MODULE.get(target_tool, "unknown")
@@ -846,6 +928,9 @@ def defroster_catalog(
         is_registered = schema_def is not None
         is_loaded = is_registered and is_mod_enabled and (target_tool in promoted_names or active_profile_key == "all")
 
+        if schema_def and isinstance(schema_def.get("parameters"), dict):
+            # structural slimming only: the on-demand schema keeps its full parameter descriptions
+            schema_def = {**schema_def, "parameters": _slim_input_schema(schema_def["parameters"], trim=False)}
         return {
             "status": "success" if schema_def else "not_found",
             "tool_name": target_tool,
@@ -855,7 +940,6 @@ def defroster_catalog(
             "module_enabled": is_mod_enabled,
             "requirements": reqs,
             "recommended_profile": rec_prof or "all",
-            "execution_syntax": f"defroster_execute_tool(tool_name='{target_tool}', arguments={{...}})",
             "schema": schema_def or {"error": f"Tool '{target_tool}' schema not found or not registered."}
         }
 
@@ -871,72 +955,75 @@ def defroster_catalog(
     activated_in_config_count = 0
 
     for cat_key, cat_data in _DEFROSTER_MODULE_CATALOG.items():
-        total_catalog_count += len(cat_data["tools"])
+        category_tools = [t for t in cat_data["tools"] if _selection_allows_tool(t["name"], cfg)]
+        if not category_tools:
+            continue
+        total_catalog_count += len(category_tools)
         mod_name = cat_data["module"]
         mod_enabled = mods.get(mod_name, {}).get("enabled", True)
         if mod_enabled:
-            activated_in_config_count += len(cat_data["tools"])
+            activated_in_config_count += len(category_tools)
 
         if target_category and target_category not in ("all", "*") and cat_key != target_category:
             continue
 
         matched_tools = []
-        for t in cat_data["tools"]:
+        for t in category_tools:
             if search_term:
-                if (search_term in t["name"].lower()) or (search_term in t["desc"].lower()) or (search_term in cat_data["title"].lower()):
+                if (
+                    search_term in t["name"].lower()
+                    or search_term in t["desc"].lower()
+                    or search_term in cat_data["title"].lower()
+                    or search_term in _MULTILINGUAL_TOOL_HINTS.get(t["name"], "").lower()  # DE/FR keywords live here since v0.9.6
+                ):
                     matched_tools.append(t)
             else:
                 matched_tools.append(t)
 
         if matched_tools or (not search_term and target_category in (cat_key, "all", "*")):
-            if include_tool_details:
-                tools_repr = []
-                for t in matched_tools:
-                    t_name = t["name"]
+            if not include_tool_details:
+                # v0.9.6 default overview: one line per category, tool names only
+                names_line = ", ".join(t["name"] for t in matched_tools)
+                filtered_categories[cat_key] = names_line if mod_enabled else f"(module off) {names_line}"
+                continue
+
+            tools_repr = []
+            for t in matched_tools:
+                t_name = t["name"]
+                t_dict: dict[str, Any] = {
+                    "name": t_name,
+                    "desc": t["desc"] if detailed else _short_text(t["desc"], 60),
+                }
+                if detailed or include_schemas:
                     is_registered = _extract_tool_schema_def(t_name) is not None
                     is_loaded = is_registered and mod_enabled and (t_name in promoted_names or active_profile_key == "all")
-                    t_status = "disabled" if not mod_enabled else "not_registered" if not is_registered else "loaded" if is_loaded else "available"
-                    
+                    t_dict["status"] = "disabled" if not mod_enabled else "not_registered" if not is_registered else "loaded" if is_loaded else "available"
                     rec_p = None
                     for pid, pdata in TOOL_PROFILES.items():
                         if t_name in pdata.get("tools", []):
                             rec_p = pid
                             break
+                    t_dict["recommended_profile"] = rec_p or "all"
+                    t_dict["requirements"] = t.get("requirements", cat_data.get("requirements", {}))
+                elif not mod_enabled:
+                    t_dict["status"] = "disabled"
+                if include_schemas:
+                    t_dict["schema"] = _extract_tool_schema_def(t_name)
+                tools_repr.append(t_dict)
 
-                    t_dict = {
-                        "name": t_name,
-                        "status": t_status,
-                        "recommended_profile": rec_p or "all",
-                        "desc": t["desc"],
-                        "requirements": t.get("requirements", cat_data.get("requirements", {}))
-                    }
-                    if include_schemas:
-                        t_dict["schema"] = _extract_tool_schema_def(t_name)
-                    tools_repr.append(t_dict)
-            else:
-                tools_repr = [{"name": t["name"]} for t in matched_tools]
-
-            cat_dict: dict[str, Any] = {
-                "title": cat_data["title"],
-                "module_name": mod_name,
-                "module_enabled": mod_enabled,
-                "tools_count": len(matched_tools),
-                "tools": tools_repr
-            }
-            if include_tool_details:
-                cat_dict["requirements"] = cat_data.get("requirements", {})
-            if include_tool_details:
-                cat_dict["description"] = cat_data["description"]
+            cat_dict: dict[str, Any] = {"tools": tools_repr}
+            if detailed:
+                cat_dict.update({
+                    "title": cat_data["title"],
+                    "module_name": mod_name,
+                    "module_enabled": mod_enabled,
+                    "tools_count": len(matched_tools),
+                    "requirements": cat_data.get("requirements", {}),
+                    "description": cat_data["description"],
+                })
+            elif not mod_enabled:
+                cat_dict["module_enabled"] = False
             filtered_categories[cat_key] = cat_dict
-
-    token_est = profile_info.get("token_estimate", 0)
-    MAX_SCHEMA_BUDGET = 7719
-    if token_est <= 4000:
-        budget_status = f"Safe (~{token_est:,} / {MAX_SCHEMA_BUDGET:,} tokens - optimal for Mammouth AI Chat)"
-    elif token_est <= MAX_SCHEMA_BUDGET:
-        budget_status = f"Safe (~{token_est:,} / {MAX_SCHEMA_BUDGET:,} tokens - within platform limit)"
-    else:
-        budget_status = f"Warning (~{token_est:,} / {MAX_SCHEMA_BUDGET:,} tokens - exceeds platform limit, promotion may fail)"
 
     # Three-Tier tool metrics
     loaded_tools_count = sum(
@@ -949,28 +1036,29 @@ def defroster_catalog(
 
     res = {
         "status": "success",
-        "active_tool_profile": {
-            "id": active_profile_key,
-            "name": profile_info["name"],
-            "token_estimate": token_est,
-            "schema_budget_status": budget_status,
-            "promoted_tools_count": len(profile_info.get("tools", [])) if profile_info.get("tools") else "all enabled",
-            "promoted_tools": profile_info.get("tools", ["all"])
-        },
+        "active_tool_profile": {"id": active_profile_key},
+        "matches": sum(len(c["tools"]) if isinstance(c, dict) else 0 for c in filtered_categories.values()) if (is_search or is_filtered_category) else None,
         "tool_inventory_metrics": {
             "loaded_in_profile": loaded_tools_count,
             "activated_in_config": activated_in_config_count,
             "total_catalog_suite": total_catalog_count
         },
-        "available_profiles": [p["id"] for p in TOOL_PROFILES.values()],
-        "total_categories": len(filtered_categories),
-        "available_categories": list(_DEFROSTER_MODULE_CATALOG.keys()),
         "categories": filtered_categories,
-        "execution_guidance": "Execute tools in the active profile directly or via 'defroster_execute_tool(tool_name, arguments)'. Switch profiles with 'defroster_catalog(switch_profile=\"<name>\")'.",
-        "dynamic_tooling_advice": "Run local scripts via powershell_exec ($0 cost)."
     }
+    if detailed:
+        # Heavy fields only on request: names, runtime token estimate (bytes/4 of the real advertised list),
+        # promoted tool names and the other profile ids.
+        res["active_tool_profile"].update({
+            "name": profile_info["name"],
+            "token_estimate": runtime_token_estimate(active_profile_key),
+            "promoted_tools": (profile_info.get("tools", ["all"]) if _selected_tools(cfg) is None else
+                               sorted(n for n in _selected_tools(cfg) if _selection_allows_tool(n, cfg))),
+        })
+        res["available_profiles"] = [p["id"] for p in TOOL_PROFILES.values()]
+        res["available_categories"] = list(_DEFROSTER_MODULE_CATALOG.keys())
+        res["dynamic_tooling_advice"] = "Run local scripts via powershell_exec ($0 cost)."
     if not include_tool_details and not include_schemas:
-        res["hint"] = "Execute tools in your active profile via defroster_execute_tool(tool_name='<name>', arguments={...}). Call defroster_catalog(tool_schema='<name>') for schemas."
+        res["hint"] = "Run via defroster_execute_tool(tool_name, arguments); filters: category, search, tool_schema, detailed."
     if profile_switch_msg:
         res["profile_switch_status"] = profile_switch_msg
     if tools_auto_refreshed:
@@ -1094,16 +1182,42 @@ _LEGACY_TOOL_ALIASES: dict[str, tuple[str, Any]] = {
 }
 
 
+def _coerce_tool_arguments(arguments: Any) -> dict[str, Any]:
+    """Normalize the `arguments` payload of defroster_execute_tool to a dict.
+
+    Some MCP clients (web chat hosts) serialize nested object parameters as a
+    JSON string. A blank/None value means "no arguments". Anything that is not a
+    JSON object raises ValueError so a malformed call is reported instead of
+    silently running the tool with empty arguments.
+    """
+    if arguments is None:
+        return {}
+    if isinstance(arguments, dict):
+        return arguments
+    if isinstance(arguments, str):
+        text = arguments.strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"'arguments' is not valid JSON: {exc.msg}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("'arguments' must be a JSON object")
+        return parsed
+    raise ValueError("'arguments' must be an object or a JSON object string")
+
+
 async def defroster_execute_tool(
     tool_name: str,
-    arguments: dict[str, Any] | None = None,
+    arguments: dict[str, Any] | str | None = None,
     ctx: Context | None = None
 ) -> dict[str, Any]:
-    """Execute a tool from the active Mammouth Defroster profile on demand.
+    """Execute a tool from the active Defrostr profile on demand.
 
     Args:
         tool_name: Name of the Defroster tool to execute (e.g. 'desktop_get_screen_info', 'system_get_specs').
-        arguments: Key-value dictionary of arguments for the tool.
+        arguments: Key-value object of arguments for the tool. A JSON object string is accepted too.
     """
     if not tool_name or not isinstance(tool_name, str):
         return {"status": "error", "error": "Invalid or missing 'tool_name' parameter."}
@@ -1112,7 +1226,10 @@ async def defroster_execute_tool(
     if t_name in ("defroster_execute_tool", "defroster_call_tool"):
         return {"status": "error", "error": "Cannot execute execution meta-tool recursively."}
 
-    args = arguments if isinstance(arguments, dict) else {}
+    try:
+        args = _coerce_tool_arguments(arguments)
+    except ValueError as exc:
+        return {"status": "error", "tool": t_name, "error": f"Invalid 'arguments': {exc}"}
 
     # Resolve retired legacy tool names transparently to canonical streamlined tools
     exec_name = t_name
@@ -1127,16 +1244,8 @@ async def defroster_execute_tool(
     profile_key = str(server_cfg.get("tool_profile", "mammouth_safe")).strip().lower()
     mods = cfg.get("modules", {})
 
-    # 1. Enforce active profile allowlist against canonical target tool
-    if profile_key == "all":
-        is_profile_allowed = True
-    elif profile_key == "custom":
-        mod = _DEFROSTER_TOOL_TO_MODULE.get(exec_name, "")
-        is_profile_allowed = exec_name in ("defroster_catalog", "defroster_health_check") or mods.get(mod, {}).get("enabled", True)
-    else:
-        profile_info = TOOL_PROFILES.get(profile_key, TOOL_PROFILES.get("mammouth_safe", {}))
-        allowed_names = set(profile_info.get("tools", [])) | {"defroster_catalog", "defroster_health_check"}
-        is_profile_allowed = exec_name in allowed_names
+    # 1. Enforce active profile allowlist against canonical target tool (shared with direct dispatch)
+    is_profile_allowed = _profile_allows_tool(exec_name, cfg) and _selection_allows_tool(exec_name, cfg)
 
     if not is_profile_allowed:
         return {
@@ -1197,17 +1306,77 @@ STREAMLINED_MODULE_TOOL_COUNTS: dict[str, int] = {
     "workspace_memory": 1,
     "smart_clipboard": 1,
     "tab_control": 6,
+    "unreal_viewport": 1,
 }
 CORE_TOOL_COUNT = 3
 
 
 def get_streamlined_tool_counts() -> tuple[dict[str, int], int]:
-    """Return canonical per-module tool counts and total registered tool count (45 module + 3 core = 48)."""
+    """Return canonical per-module tool counts and total registered tool count (46 module + 3 core = 49)."""
     counts = dict(STREAMLINED_MODULE_TOOL_COUNTS)
     return counts, CORE_TOOL_COUNT + sum(counts.values())
 
 
 _registered_tool_names: set[str] = set()
+
+
+# Tools that bound their own answer size and report it themselves (slices / max_chars / own `truncated` flag).
+# The global max_result_chars cap would only fight their documented semantics, so it is not applied to them.
+_SELF_BOUNDED_TOOLS = frozenset({"file_read", "tab_send", "tab_wait_response", "tab_read", "broadcast", "relay"})
+
+
+def _result_settings(tool_name: str = "") -> tuple[int, bool]:
+    """(max_result_chars, structured_content) from config; read per call so GUI changes apply live."""
+    try:
+        srv = load_config().get("server", {})
+        cap = int(srv.get("max_result_chars", _result_diet.DEFAULT_MAX_RESULT_CHARS))
+        if tool_name in _SELF_BOUNDED_TOOLS:
+            cap = 0
+        return max(cap, 0), bool(srv.get("structured_content", False))
+    except Exception:
+        return _result_diet.DEFAULT_MAX_RESULT_CHARS, False
+
+
+_TOKEN_ESTIMATE_CACHE: dict[tuple, int] = {}
+
+
+def advertised_tools_payload() -> list[dict[str, Any]]:
+    """The tools/list payload (as plain JSON dicts) the active profile advertises right now."""
+    async def _collect() -> list[dict[str, Any]]:
+        # in-process client = the same filtered + sanitized list a real MCP client receives
+        from fastmcp import Client
+
+        async with Client(mcp) as client:
+            return [t.model_dump(mode="json", by_alias=True, exclude_none=True) for t in await client.list_tools()]
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(_collect())
+    import concurrent.futures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(lambda: asyncio.run(_collect())).result(timeout=15)
+
+
+def runtime_token_estimate(profile_key: str | None = None) -> int:
+    """Token estimate (bytes / 4) of the tool list the active profile really advertises; cached per
+    profile + listing mode + enabled modules. Replaces the hardcoded TOOL_PROFILES numbers."""
+    cfg = load_config()
+    active = str(cfg.get("server", {}).get("tool_profile", "mammouth_safe")).strip().lower()
+    key = (profile_key or active, _tool_listing_mode(), _selected_tools(cfg),
+           tuple(sorted(k for k, v in cfg.get("modules", {}).items() if isinstance(v, dict) and v.get("enabled", True))))
+    if key in _TOKEN_ESTIMATE_CACHE:
+        return _TOKEN_ESTIMATE_CACHE[key]
+    try:
+        if profile_key and profile_key != active:
+            raise LookupError("estimate only available for the active profile")
+        payload = json.dumps({"tools": advertised_tools_payload()}, ensure_ascii=False, separators=(",", ":"))
+        est = len(payload.encode("utf-8")) // 4
+    except Exception:
+        est = int(TOOL_PROFILES.get(profile_key or active, {}).get("token_estimate", 0))
+    _TOKEN_ESTIMATE_CACHE[key] = est
+    return est
 
 
 def register_active_tools():
@@ -1217,10 +1386,30 @@ def register_active_tools():
         def decorator(fn):
             tool_name = name or fn.__name__
             if tool_name not in _registered_tool_names:
-                if name is None:
-                    mcp.tool()(fn)
+                # v0.9.6: every answer goes through the central slim serializer (compact JSON, pruned
+                # empties, one copy on the wire, explicit truncation); output_schema=None keeps FastMCP
+                # from forcing structuredContent for dict-returning tools.
+                from inspect import iscoroutinefunction
+
+                def check_selection():
+                    if not _selection_allows_tool(tool_name, load_config()):
+                        raise PermissionError(f"Tool '{tool_name}' is disabled by the local MCP selection.")
+
+                if iscoroutinefunction(fn):
+                    @functools.wraps(fn)
+                    async def selected_fn(*args, **kwargs):
+                        check_selection()
+                        return await fn(*args, **kwargs)
                 else:
-                    mcp.tool(name=name)(fn)
+                    @functools.wraps(fn)
+                    def selected_fn(*args, **kwargs):
+                        check_selection()
+                        return fn(*args, **kwargs)
+                slim_fn = _result_diet.wrap_tool(selected_fn, lambda _tn=tool_name: _result_settings(_tn))
+                if name is None:
+                    mcp.tool(output_schema=None)(slim_fn)
+                else:
+                    mcp.tool(name=name, output_schema=None)(slim_fn)
                 _registered_tool_names.add(tool_name)
             return fn
         return decorator
@@ -1232,9 +1421,9 @@ def register_active_tools():
     mods = cfg.get("modules", {})
 
     if mods.get("memory", {}).get("enabled", True):
-        register(name="memory_save")(require_module("memory")(memory_save_clean))
-        register(name="memory_recall")(require_module("memory")(memory_recall_clean))
-        register(name="memory_delete")(require_module("memory")(memory_delete_clean))
+        register(name="memory_save")(require_module("memory", tool_name="memory_save")(memory_save_clean))
+        register(name="memory_recall")(require_module("memory", tool_name="memory_recall")(memory_recall_clean))
+        register(name="memory_delete")(require_module("memory", tool_name="memory_delete")(memory_delete_clean))
 
     if mods.get("tasks_kanban", {}).get("enabled", True):
         register()(require_module("tasks_kanban")(task_board))
@@ -1244,14 +1433,14 @@ def register_active_tools():
         register()(require_module("task_scheduler")(task_schedule_manage))
 
     if mods.get("file_ops", {}).get("enabled", True):
-        register(name="file_read")(require_module("file_ops")(file_read_clean))
-        register(name="file_write")(require_module("file_ops")(file_write_clean))
-        register(name="file_replace_chunk")(require_module("file_ops")(file_replace_chunk_clean))
-        register(name="file_search_text")(require_module("file_ops")(file_search_text_clean))
-        register(name="directory_list")(require_module("file_ops")(directory_list_clean))
+        register(name="file_read")(require_module("file_ops", tool_name="file_read")(file_read_clean))
+        register(name="file_write")(require_module("file_ops", tool_name="file_write")(file_write_clean))
+        register(name="file_replace_chunk")(require_module("file_ops", tool_name="file_replace_chunk")(file_replace_chunk_clean))
+        register(name="file_search_text")(require_module("file_ops", tool_name="file_search_text")(file_search_text_clean))
+        register(name="directory_list")(require_module("file_ops", tool_name="directory_list")(directory_list_clean))
 
     if mods.get("shell_processes", {}).get("enabled", True):
-        register(name="powershell_exec")(require_module("shell_processes")(powershell_exec_clean))
+        register(name="powershell_exec")(require_module("shell_processes", tool_name="powershell_exec")(powershell_exec_clean))
         register()(require_module("shell_processes")(desktop_open))
         register()(require_module("shell_processes")(process_manage))
 
@@ -1261,12 +1450,12 @@ def register_active_tools():
         register()(require_module("putty_ssh")(ssh_transfer_file))
 
     if mods.get("system_monitor", {}).get("enabled", True):
-        register(name="system_get_specs")(require_module("system_monitor")(system_specs_dispatch))
+        register(name="system_get_specs")(require_module("system_monitor", tool_name="system_get_specs")(system_specs_dispatch))
         register()(require_module("system_monitor")(system_get_processes))
         register()(require_module("system_monitor")(system_event_logs))
 
     if mods.get("screen_capture", {}).get("enabled", True):
-        register(name="screen_capture")(require_module("screen_capture")(screen_capture_dispatch))
+        register(name="screen_capture")(require_module("screen_capture", tool_name="screen_capture")(screen_capture_dispatch))
         register()(require_module("screen_capture")(screen_windows))
         # screen_grant_consent / screen_revoke_consent are intentionally NOT exposed as MCP tools:
         # consent must come from the human via the GUI, never from the model itself.
@@ -1274,11 +1463,14 @@ def register_active_tools():
     if mods.get("web_tools", {}).get("enabled", True):
         register()(require_module("web_tools")(web_fetch))
 
+    if mods.get("unreal_viewport", {}).get("enabled", True):
+        register()(require_module("unreal_viewport")(unreal_viewport))
+
     if mods.get("mammouth_code", {}).get("enabled", True):
-        register(name="mammouth_code")(require_module("mammouth_code")(mammouth_code_dispatch))
+        register(name="mammouth_code")(require_module("mammouth_code", tool_name="mammouth_code")(mammouth_code_dispatch))
 
     if mods.get("claude_code", {}).get("enabled", True):
-        register(name="claude_code")(require_module("claude_code")(claude_code_dispatch))
+        register(name="claude_code")(require_module("claude_code", tool_name="claude_code")(claude_code_dispatch))
 
     if mods.get("desktop_input", {}).get("enabled", True):
         register()(require_module("desktop_input")(desktop_get_screen_info))
@@ -1333,6 +1525,7 @@ _DEFROSTER_TOOL_TO_MODULE: dict[str, str] = {
     "system_get_specs": "system_monitor", "system_get_processes": "system_monitor", "system_event_logs": "system_monitor", "system_get_gpu_info": "system_monitor", "system_get_event_logs": "system_monitor", "system_list_event_channels": "system_monitor",
     "screen_capture": "screen_capture", "screen_windows": "screen_capture", "screen_list_monitors": "screen_capture", "screen_list_windows": "screen_capture", "screen_capture_active_window": "screen_capture", "screen_capture_window": "screen_capture", "screen_set_tracked_window": "screen_capture", "screen_get_tracked_window": "screen_capture",
     "web_fetch": "web_tools", "web_fetch_url": "web_tools", "web_check_status": "web_tools",
+    "unreal_viewport": "unreal_viewport",
     "mammouth_code": "mammouth_code", "mammouth_code_status": "mammouth_code", "get_mammouth_code_status": "mammouth_code", "launch_mammouth_terminal": "mammouth_code", "mammouth_code_launch_terminal": "mammouth_code", "run_mammouth_task": "mammouth_code", "mammouth_code_run_task": "mammouth_code", "install_or_update_mammouth_code": "mammouth_code", "mammouth_code_install_or_update": "mammouth_code", "sync_opencode_mcp_config": "mammouth_code", "mammouth_code_sync_mcp": "mammouth_code",
     "claude_code": "claude_code", "claude_code_status": "claude_code", "get_claude_code_status": "claude_code", "launch_claude_terminal": "claude_code", "claude_code_launch_terminal": "claude_code", "run_claude_task": "claude_code", "claude_code_run_task": "claude_code", "sync_claude_code_mcp": "claude_code", "claude_code_sync_mcp": "claude_code",
     "desktop_get_screen_info": "desktop_input", "desktop_mouse": "desktop_input", "desktop_keyboard": "desktop_input", "mouse_move": "desktop_input", "mouse_click": "desktop_input", "mouse_drag": "desktop_input", "mouse_scroll": "desktop_input", "mouse_get_position": "desktop_input", "keyboard_type": "desktop_input", "keyboard_press": "desktop_input", "keyboard_hotkey": "desktop_input",
@@ -1385,6 +1578,166 @@ def _sanitize_schema_dict(schema: dict[str, Any]) -> None:
 
         if "type" not in prop_val and "anyOf" not in prop_val and "oneOf" not in prop_val and "$ref" not in prop_val:
             prop_val["type"] = "string"
+
+
+# 'lazy' listing: only the router tools and the chat-tab tools are advertised; everything else is reached via
+# defroster_execute_tool after a defroster_catalog lookup (the profile gate still applies to every call).
+_LAZY_LISTED_TOOLS = frozenset({
+    "defroster_catalog", "defroster_execute_tool",
+    "tabs_list", "tab_send", "tab_wait_response", "tab_read", "broadcast", "relay",
+})
+
+
+def _lazy_filter(tools: Any) -> Any:
+    if _tool_listing_mode() != "lazy":
+        return tools
+    return [t for t in tools if (t.get("name") if isinstance(t, dict) else getattr(t, "name", "")) in _LAZY_LISTED_TOOLS]
+
+
+_TOOL_DESC_MAX = 64
+_PARAM_DESC_MAX = 34
+
+
+def _tool_listing_mode() -> str:
+    """server.tool_listing: 'full' (legacy schemas) | 'compact' (default) | 'lazy' (compact + reduced list)."""
+    try:
+        mode = str(load_config().get("server", {}).get("tool_listing", "compact")).strip().lower()
+    except Exception:
+        mode = "compact"
+    return mode if mode in ("full", "compact", "lazy") else "compact"
+
+
+def _short_text(text: str, limit: int) -> str:
+    """First sentence/line of ``text`` collapsed to one line, hard-capped at ``limit`` characters."""
+    text = str(text or "").strip()
+    if not text:
+        return ""
+    text = re.split(r"\n\s*\n|\n\s*Args?:", text, maxsplit=1)[0]
+    text = " ".join(text.split())
+    text = re.sub(r"^Optional\s+", "", text)
+
+    def _balanced(s: str) -> str:
+        # never leave a dangling "(" or an unclosed quote at the cut point
+        if s.count("(") > s.count(")"):
+            s = s[: s.rfind("(")]
+        if s.count("'") % 2:
+            s = s[: s.rfind("'")]
+        return s.rstrip(" ,;:.-(")
+
+    if len(text) <= limit:
+        return text.rstrip(".")
+    cut = text[:limit]
+    for sep in (". ", "; ", ", ", " - ", " ("):
+        pos = cut.rfind(sep)
+        if pos >= limit * 0.5:
+            cand = _balanced(cut[:pos])
+            if cand:
+                return cand
+    pos = cut.rfind(" ")
+    return _balanced(cut[:pos] if pos >= limit * 0.5 else cut[: limit - 1])
+
+
+def _desc_only_lists_enum(desc: str, enum: list) -> bool:
+    words = set(re.findall(r"[A-Za-z0-9_\-\.]+", str(desc).lower()))
+    values = {str(v).lower() for v in enum}
+    extra = words - values - {"or", "and", "default", "to", "the", "of", "a", "one"}
+    return not extra
+
+
+def _is_zero_default(value: Any) -> bool:
+    if value is None or value is False or value == "":
+        return True
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0
+
+
+_DESC_STOPWORDS = frozenset(
+    "a an the of to for in on at by with when if is are or and as be it its this that from into only "
+    "optional default max min use used using value values string number name text id".split()
+)
+
+
+def _desc_adds_information(desc: str, name: str, enum: Any = None) -> bool:
+    """False when the description only restates the parameter name (nothing a model could not infer)."""
+    tokens = set(re.findall(r"[a-z0-9]+", str(desc).lower()))
+    known = set(re.findall(r"[a-z0-9]+", str(name).lower())) | _DESC_STOPWORDS
+    if isinstance(enum, list):
+        known |= {str(v).lower() for v in enum}
+    return len(tokens - known) >= 2
+
+
+def _slim_prop(prop: Any, name: str = "", trim: bool = True) -> Any:
+    """Compact one property schema: drop null branches/defaults/titles, shorten the description."""
+    if not isinstance(prop, dict):
+        return prop
+    out = {k: v for k, v in prop.items() if k != "title"}
+    if isinstance(out.get("additionalProperties"), bool):
+        out.pop("additionalProperties")
+    any_of = out.get("anyOf")
+    if isinstance(any_of, list):
+        branches = [b for b in any_of if not (isinstance(b, dict) and b.get("type") == "null")]
+        if len(branches) != len(any_of) and branches:
+            out.pop("anyOf")
+            if len(branches) == 1 and isinstance(branches[0], dict):
+                for k, v in branches[0].items():
+                    out.setdefault(k, v)
+            else:
+                out["anyOf"] = branches
+        if "anyOf" in out:
+            out["anyOf"] = [_slim_prop(b, "", trim) for b in out["anyOf"]]
+    # defaults that equal the type's zero value ("", 0, false, null) carry no information for the model
+    if "default" in out and _is_zero_default(out["default"]):
+        out.pop("default", None)
+    if isinstance(out.get("items"), dict):
+        out["items"] = _slim_prop(out["items"], "", trim)
+    if isinstance(out.get("properties"), dict):
+        out["properties"] = {k: _slim_prop(v, k, trim) for k, v in out["properties"].items()}
+    desc = out.get("description")
+    if desc is not None and trim:
+        if isinstance(out.get("enum"), list) and _desc_only_lists_enum(desc, out["enum"]):
+            out.pop("description")
+        elif not _desc_adds_information(desc, name, out.get("enum")):
+            out.pop("description")
+        else:
+            short = _short_text(desc, _PARAM_DESC_MAX)
+            if short:
+                out["description"] = short
+            else:
+                out.pop("description")
+    return out
+
+
+def _slim_input_schema(schema: Any, trim: bool = True) -> Any:
+    if not isinstance(schema, dict):
+        return schema
+    out = {k: v for k, v in schema.items() if k != "title"}
+    if isinstance(out.get("additionalProperties"), bool):
+        out.pop("additionalProperties")
+    if isinstance(out.get("properties"), dict):
+        out["properties"] = {k: _slim_prop(v, k, trim) for k, v in out["properties"].items()}
+    if out.get("required") == []:
+        out.pop("required")
+    return out
+
+
+def _slim_tool(tool: Any) -> None:
+    """Replace (never mutate in place) the advertised input schema and shorten the tool description."""
+    if isinstance(tool, dict):
+        key = "inputSchema" if "inputSchema" in tool else "input_schema"
+        if isinstance(tool.get(key), dict):
+            tool[key] = _slim_input_schema(tool[key])
+        tool["description"] = _short_text(tool.get("description", ""), _TOOL_DESC_MAX)
+        return
+    for attr in ("inputSchema", "input_schema", "parameters"):
+        cur = getattr(tool, attr, None) if (attr in getattr(tool, "__dict__", {}) or attr in getattr(type(tool), "model_fields", {})) else None
+        if isinstance(cur, dict):
+            try:
+                setattr(tool, attr, _slim_input_schema(cur))
+            except Exception:
+                pass
+    try:
+        tool.description = _short_text(getattr(tool, "description", "") or "", _TOOL_DESC_MAX)
+    except Exception:
+        pass
 
 
 _MULTILINGUAL_TOOL_HINTS: dict[str, str] = {
@@ -1547,6 +1900,9 @@ def _sanitize_mcp_tool_schema(tool: Any) -> None:
         _hints = _annotation_hints_for(t_name)
         if _hints:
             tool["annotations"] = _hints
+        if _tool_listing_mode() != "full":
+            _slim_tool(tool)
+            return
         if t_name and t_name in _MULTILINGUAL_TOOL_HINTS:
             hint = _MULTILINGUAL_TOOL_HINTS[t_name]
             desc = tool.get("description", "") or ""
@@ -1583,6 +1939,11 @@ def _sanitize_mcp_tool_schema(tool: Any) -> None:
                 tool.outputSchema = None
             except Exception:
                 pass
+    # v0.9.6: compact listing (default) advertises slim schemas and short descriptions; the DE/FR keyword
+    # hints stay in _MULTILINGUAL_TOOL_HINTS for catalog search only. 'full' restores the legacy listing.
+    if _tool_listing_mode() != "full":
+        _slim_tool(tool)
+        return
     # Multilingual Keyword Enrichment (DE / FR / EN) for Mammouth AI and international clients
     t_name = getattr(tool, "name", None)
     if t_name and t_name in _MULTILINGUAL_TOOL_HINTS:
@@ -1619,11 +1980,19 @@ async def _profile_filtered_list_tools(*args, **kwargs) -> Any:
         allowed_names = set(profile_info.get("tools", [])) | {"defroster_catalog", "defroster_health_check", "defroster_execute_tool"}
         filtered_tools = [t for t in tools if t.name in allowed_names]
 
-    # Sanitize each tool schema
+    filtered_tools = _lazy_filter([t for t in filtered_tools if _selection_allows_tool(t.name, cfg)])
+    # Sanitize a copy of each tool so the registered tool keeps its full description/schema
+    # (catalog tool_schema lookups, 'full' listing mode)
+    sanitized_tools = []
     for t in filtered_tools:
+        try:
+            t = t.model_copy()
+        except Exception:
+            pass
         _sanitize_mcp_tool_schema(t)
+        sanitized_tools.append(t)
 
-    return filtered_tools
+    return sanitized_tools
 
 
 mcp.list_tools = _profile_filtered_list_tools
@@ -1647,6 +2016,7 @@ if hasattr(mcp, "_list_tools_mcp"):
                 profile_info = TOOL_PROFILES.get(profile_key, TOOL_PROFILES["mammouth_safe"])
                 allowed_names = set(profile_info.get("tools", [])) | {"defroster_catalog", "defroster_health_check", "defroster_execute_tool"}
                 result.tools = [t for t in result.tools if t.name in allowed_names]
+        result.tools = _lazy_filter([t for t in result.tools if _selection_allows_tool(t.name, cfg)])
         for tool in result.tools:
             _sanitize_mcp_tool_schema(tool)
         return result
@@ -1785,6 +2155,7 @@ if hasattr(mcp, "_mcp_server"):
                         allowed_names = set(profile_info.get("tools", [])) | {"defroster_catalog", "defroster_health_check", "defroster_execute_tool"}
                         filtered = [t for t in tools_list if getattr(t, "name", "") in allowed_names]
 
+                    filtered = _lazy_filter([t for t in filtered if _selection_allows_tool(t.name, cfg)])
                     for tool in filtered:
                         _sanitize_mcp_tool_schema(tool)
 
@@ -1974,23 +2345,32 @@ def _consume_oauth_csrf_token(csrf_token: str) -> dict[str, str] | None:
 def _resolve_oauth_db_path() -> Path:
     """Where OAuth clients and tokens live.
 
-    The release build keeps them in %APPDATA%\\MammouthDefroster9000 so registered MCP
-    connections survive updates (every release unpacks into its own folder). Source runs and
-    tests keep using the local file; MAMMOUTH_DEFROSTER_OAUTH_DB overrides both.
+    The release build keeps them in %APPDATA%\\Defrostr so registered MCP connections
+    survive updates (every release unpacks into its own folder), automatically migrating
+    any legacy %APPDATA%\\MammouthDefroster9000\\oauth.db on first launch. Source runs and
+    tests keep using the local file; DEFROSTR_OAUTH_DB (or legacy MAMMOUTH_DEFROSTER_OAUTH_DB)
+    overrides both.
     """
-    override = os.environ.get("MAMMOUTH_DEFROSTER_OAUTH_DB", "").strip()
+    override = (
+        os.environ.get("DEFROSTR_OAUTH_DB", "").strip()
+        or os.environ.get("MAMMOUTH_DEFROSTER_OAUTH_DB", "").strip()
+    )
     if override:
         return Path(override)
     local_db = ROOT_DIR / "oauth.db"
     appdata = os.environ.get("APPDATA", "").strip()
     if not getattr(sys, "frozen", False) or not appdata:
         return local_db
-    central_db = Path(appdata) / "MammouthDefroster9000" / "oauth.db"
+    central_db = Path(appdata) / "Defrostr" / "oauth.db"
+    legacy_central_db = Path(appdata) / "MammouthDefroster9000" / "oauth.db"
     try:
         central_db.parent.mkdir(parents=True, exist_ok=True)
-        if not central_db.exists() and local_db.exists():
-            # One-time takeover of the connections registered with this install
-            shutil.copy2(local_db, central_db)
+        if not central_db.exists():
+            if legacy_central_db.exists():
+                shutil.copy2(legacy_central_db, central_db)
+            elif local_db.exists():
+                # One-time takeover of the connections registered with this install
+                shutil.copy2(local_db, central_db)
     except Exception as exc:
         print(f"[OAUTH] Central DB unavailable, using local oauth.db: {exc}", file=sys.stderr)
         return local_db
@@ -2029,9 +2409,13 @@ def _init_oauth_db():
                     code_challenge TEXT,
                     code_challenge_method TEXT,
                     expires_at REAL,
-                    used INTEGER DEFAULT 0
+                    used INTEGER DEFAULT 0,
+                    scope TEXT DEFAULT 'mcp'
                 )
             """)
+            existing_code_cols = {row[1] for row in conn.execute("PRAGMA table_info(oauth_codes)")}
+            if "scope" not in existing_code_cols:
+                conn.execute("ALTER TABLE oauth_codes ADD COLUMN scope TEXT DEFAULT 'mcp'")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS oauth_tokens (
                     access_token TEXT PRIMARY KEY,
@@ -2154,11 +2538,20 @@ def _get_oauth_client(client_id: str) -> dict[str, Any] | None:
         return data
 
 
-def _save_oauth_code(code: str, client_id: str, redirect_uri: str, code_challenge: str, code_challenge_method: str, expires_at: float):
+def _save_oauth_code(
+    code: str,
+    client_id: str,
+    redirect_uri: str,
+    code_challenge: str,
+    code_challenge_method: str,
+    expires_at: float,
+    scope: str = "mcp",
+):
+    effective_scope = str(scope or "mcp").strip() or "mcp"
     with sqlite3.connect(OAUTH_DB_PATH) as conn:
         conn.execute(
-            "INSERT INTO oauth_codes (code, client_id, redirect_uri, code_challenge, code_challenge_method, expires_at, used) VALUES (?, ?, ?, ?, ?, ?, 0)",
-            (code, client_id, redirect_uri, code_challenge, code_challenge_method, expires_at)
+            "INSERT INTO oauth_codes (code, client_id, redirect_uri, code_challenge, code_challenge_method, expires_at, used, scope) VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+            (code, client_id, redirect_uri, code_challenge, code_challenge_method, expires_at, effective_scope)
         )
         conn.commit()
 
@@ -2387,6 +2780,78 @@ _GEMINI_EXACT_OAUTH_HOSTS = (
 )
 
 
+_BUILT_IN_TRUSTED_OAUTH_HOSTS = (
+    "mammouth.ai",
+    "chatgpt.com",
+    "openai.com",
+    "oaiusercontent.com",
+    "claude.ai",
+    "anthropic.com",
+    "claude.com",
+    "qwen.ai",
+    "qianwen.com",
+    "qwenlm.ai",
+    "mistral.ai",
+    "grok.com",
+    "x.ai",
+    "huggingface.co",
+)
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _get_extra_oauth_redirect_hosts() -> list[str]:
+    """Return sanitized exact HTTPS hostnames configured via server.extra_oauth_redirect_hosts."""
+    try:
+        raw = load_config().get("server", {}).get("extra_oauth_redirect_hosts", [])
+    except Exception:
+        return []
+    valid, _ = normalize_extra_oauth_redirect_hosts(raw)
+    return valid
+
+
+def _build_oauth_csp_header() -> bytes:
+    """Build frame-ancestors CSP dynamically for built-in and configured OAuth client hosts."""
+    ancestors = [
+        "'self'",
+        "https://mammouth.ai",
+        "https://*.mammouth.ai",
+        "https://chatgpt.com",
+        "https://*.chatgpt.com",
+        "https://openai.com",
+        "https://*.openai.com",
+        "https://claude.ai",
+        "https://*.claude.ai",
+        "https://anthropic.com",
+        "https://*.anthropic.com",
+        "https://claude.com",
+        "https://*.claude.com",
+        "https://gemini.google.com",
+        "https://oauth-redirect.googleusercontent.com",
+        "https://oauth-redirect-sandbox.googleusercontent.com",
+        "https://oauth-redirect-test.googleusercontent.com",
+        "https://vertexaisearch.cloud.google.com",
+        "https://qwen.ai",
+        "https://*.qwen.ai",
+        "https://qianwen.com",
+        "https://*.qianwen.com",
+        "https://qwenlm.ai",
+        "https://*.qwenlm.ai",
+        "https://mistral.ai",
+        "https://*.mistral.ai",
+        "https://grok.com",
+        "https://*.grok.com",
+        "https://x.ai",
+        "https://*.x.ai",
+        "https://huggingface.co",
+        "https://*.huggingface.co",
+    ]
+    for host in _get_extra_oauth_redirect_hosts():
+        origin = f"https://{host}"
+        if origin not in ancestors:
+            ancestors.append(origin)
+    return ("frame-ancestors " + " ".join(ancestors)).encode("latin1")
+
+
 def _detect_oauth_client_name(redirect_uris: list[str], client_id: str = "") -> str:
     """Resolve human-readable OAuth client label from redirect URIs or client_id."""
     haystack = [str(u or "").lower() for u in redirect_uris] + ([str(client_id).lower()] if client_id else [])
@@ -2399,11 +2864,19 @@ def _detect_oauth_client_name(redirect_uris: list[str], client_id: str = "") -> 
         for s in haystack
     ):
         return "Gemini"
+    if any("qwen" in s or "qianwen" in s for s in haystack):
+        return "Qwen"
+    if any("mistral" in s for s in haystack):
+        return "Mistral"
+    if any("grok.com" in s or "x.ai" in s for s in haystack):
+        return "Grok"
+    if any("huggingface" in s for s in haystack):
+        return "HuggingChat"
     return "Mammouth AI"
 
 
 def _is_trusted_oauth_redirect_uri(uri: str) -> bool:
-    """Validate that redirect URI points strictly to trusted Mammouth AI, ChatGPT/OpenAI, Claude/Anthropic, Google Gemini, or localhost domains/schemes."""
+    """Validate that redirect URI points strictly to trusted AI hosts, configured HTTPS hosts, or loopback callbacks."""
     if not uri:
         return False
     try:
@@ -2411,30 +2884,74 @@ def _is_trusted_oauth_redirect_uri(uri: str) -> bool:
         if parsed.scheme in ("claude", "anthropic"):
             return True
         host = (parsed.hostname or "").lower()
-        trusted_hosts = (
-            "mammouth.ai",
-            "chatgpt.com",
-            "openai.com",
-            "oaiusercontent.com",
-            "claude.ai",
-            "anthropic.com",
-            "claude.com",
-        )
         if host in _GEMINI_EXACT_OAUTH_HOSTS:
             return parsed.scheme == "https"
-        if host in trusted_hosts or host.endswith(tuple(f".{h}" for h in trusted_hosts)):
+        if host in _BUILT_IN_TRUSTED_OAUTH_HOSTS or host.endswith(tuple(f".{h}" for h in _BUILT_IN_TRUSTED_OAUTH_HOSTS)):
             return parsed.scheme == "https"
-        if host in ("localhost", "127.0.0.1", "::1"):
+        if host in _get_extra_oauth_redirect_hosts():
+            return parsed.scheme == "https"
+        if host in _LOOPBACK_HOSTS:
             return parsed.scheme in ("http", "https")
     except Exception:
         return False
     return False
 
 
+def _redirect_uri_matches(candidate: str, registered_uris: list[str]) -> bool:
+    """Match a redirect URI against registered URIs, allowing RFC 8252 loopback port changes."""
+    if not candidate:
+        return False
+    if not registered_uris:
+        return True
+    norm_candidate = candidate.rstrip("/")
+    if any(norm_candidate == str(u or "").rstrip("/") for u in registered_uris):
+        return True
+    try:
+        cand = urllib.parse.urlparse(candidate)
+    except Exception:
+        return False
+    cand_host = (cand.hostname or "").lower()
+    if cand_host not in _LOOPBACK_HOSTS or cand.scheme not in ("http", "https"):
+        return False
+    cand_path = cand.path.rstrip("/")
+    for reg in registered_uris:
+        try:
+            rp = urllib.parse.urlparse(str(reg or ""))
+        except Exception:
+            continue
+        if (
+            rp.scheme == cand.scheme
+            and (rp.hostname or "").lower() == cand_host
+            and rp.path.rstrip("/") == cand_path
+        ):
+            return True
+    return False
+
+
+def _extend_public_client_redirect_uris(client_id: str, client_data: dict[str, Any], redirect_uri: str) -> list[str]:
+    """Safely add a verified trusted redirect URI for public clients rotating callbacks (e.g., Gemini or loopback ports)."""
+    registered = list(client_data.get("redirect_uris") or [])
+    if (
+        client_id
+        and not client_data.get("client_secret")
+        and _is_trusted_oauth_redirect_uri(redirect_uri)
+        and redirect_uri not in registered
+    ):
+        registered.append(redirect_uri)
+        _save_oauth_client(
+            client_id,
+            str(client_data.get("client_secret") or ""),
+            str(client_data.get("client_name") or _detect_oauth_client_name(registered, client_id)),
+            registered,
+        )
+    return registered
+
+
 async def oauth_register(request: Request):
     # Rate limiting — max 120 per hour for loopback, 30 per hour for external
     client_ip = _request_client_ip(request)
     if not _check_oauth_register_rate_limit(client_ip):
+        logger.warning("OAuth /oauth/register rate-limited for %s", client_ip)
         return JSONResponse(
             {"error": "too_many_requests", "error_description": "Registration rate limit exceeded. Try again later."},
             status_code=429
@@ -2448,6 +2965,7 @@ async def oauth_register(request: Request):
         auth_header = request.headers.get("authorization", "")
         provided = auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
         if not provided or not secrets.compare_digest(provided, reg_token):
+            logger.warning("OAuth /oauth/register rejected: invalid registration_token (%s)", client_ip)
             return JSONResponse(
                 {"error": "unauthorized", "error_description": "Valid registration_token required for dynamic client registration."},
                 status_code=401
@@ -2469,11 +2987,17 @@ async def oauth_register(request: Request):
     if not client_name:
         client_name = _detect_oauth_client_name(redirect_uris)
 
-    # F-02 Hardening: Dynamic registration only allowed for trusted Mammouth AI, ChatGPT/OpenAI, Claude/Anthropic, Google Gemini, or localhost redirect URIs
+    # F-02 Hardening: Dynamic registration only allowed for built-in trusted hosts, configured extra HTTPS hosts, or localhost
     for u in redirect_uris:
         if not _is_trusted_oauth_redirect_uri(u):
+            parsed_bad = urllib.parse.urlparse(str(u or ""))
+            logger.warning(
+                "OAuth /oauth/register rejected invalid_redirect_uri (scheme=%s host=%s)",
+                parsed_bad.scheme,
+                parsed_bad.hostname or "",
+            )
             return JSONResponse(
-                {"error": "invalid_redirect_uri", "error_description": f"Redirect URI '{u}' is not allowed. Must belong to mammouth.ai, chatgpt.com, openai.com, claude.ai, anthropic.com, Google Gemini OAuth callbacks, or localhost."},
+                {"error": "invalid_redirect_uri", "error_description": f"Redirect URI '{u}' is not allowed. Must belong to a built-in trusted AI client, configured extra_oauth_redirect_hosts, or localhost."},
                 status_code=400
             )
 
@@ -2513,7 +3037,7 @@ def _render_consent_page(request: Request, client_name: str, params: dict[str, s
     is_claude = "claude" in client_name.lower() or "anthropic" in client_name.lower()
     is_chatgpt = "chatgpt" in client_name.lower() or "openai" in client_name.lower()
     is_gemini = "gemini" in client_name.lower() or "google" in client_name.lower()
-    logo_icon = "🦣 ⚡"
+    logo_icon = "❄️ ⚡"
     if is_chatgpt:
         client_desc = "OpenAI ChatGPT wants to connect to your local Defrostr."
     elif is_claude:
@@ -2543,8 +3067,10 @@ def _render_consent_page(request: Request, client_name: str, params: dict[str, s
         <title>Defrostr — Authorization</title>
         <style>
             body {{
-                background-color: #0B0D13;
-                color: #E2E8F0;
+                background-color: #000000;
+                background-image: radial-gradient(circle at 20% 0%, rgba(14, 165, 233, 0.14), transparent 45%),
+                                  radial-gradient(circle at 80% 100%, rgba(251, 146, 60, 0.10), transparent 45%);
+                color: #F1F5F9;
                 font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
                 display: flex;
                 align-items: center;
@@ -2555,13 +3081,13 @@ def _render_consent_page(request: Request, client_name: str, params: dict[str, s
                 box-sizing: border-box;
             }}
             .card {{
-                background: #141721;
-                border: 1px solid #232936;
+                background: #05070B;
+                border: 1px solid #1E293B;
                 border-radius: 16px;
                 width: 100%;
                 max-width: 460px;
                 padding: 32px;
-                box-shadow: 0 12px 36px rgba(0, 0, 0, 0.5);
+                box-shadow: 0 20px 48px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(56, 189, 248, 0.08);
                 text-align: center;
             }}
             .logo {{
@@ -2590,8 +3116,8 @@ def _render_consent_page(request: Request, client_name: str, params: dict[str, s
                 margin-bottom: 20px;
             }}
             .info-box {{
-                background: #1A1F2C;
-                border: 1px solid #2D3748;
+                background: #0A0D14;
+                border: 1px solid #1E293B;
                 border-radius: 10px;
                 padding: 16px;
                 text-align: left;
@@ -2635,9 +3161,9 @@ def _render_consent_page(request: Request, client_name: str, params: dict[str, s
                 padding: 10px 12px;
                 margin-bottom: 16px;
                 border-radius: 8px;
-                border: 1px solid #2D3748;
-                background: #0B0D13;
-                color: #E2E8F0;
+                border: 1px solid #1E293B;
+                background: #000000;
+                color: #F8FAFC;
                 font-size: 14px;
             }}
             .error-box {{
@@ -2700,24 +3226,47 @@ async def oauth_authorize(request: Request):
         code_challenge = params.get("code_challenge", "")
         code_challenge_method = params.get("code_challenge_method", "S256")
 
-        # Validate client_id and redirect_uri
+        # Validate client_id and redirect_uri upfront
         if not redirect_uri:
             redirect_uri = "https://mammouth.ai/api/mcp/oauth/callback"
 
+        if not _is_trusted_oauth_redirect_uri(redirect_uri):
+            parsed_bad = urllib.parse.urlparse(redirect_uri)
+            logger.warning(
+                "OAuth GET /oauth/authorize rejected untrusted redirect_uri (client_id=%s scheme=%s host=%s)",
+                client_id or "<none>",
+                parsed_bad.scheme,
+                parsed_bad.hostname or "",
+            )
+            return JSONResponse(
+                {"error": "invalid_redirect_uri", "error_description": "Untrusted redirect_uri for authorization."},
+                status_code=400
+            )
+
         client_info = _get_oauth_client(client_id) if client_id else None
         if not client_info:
-            # If client_id is not yet in oauth.db but points to trusted callback, auto-register
-            if _is_trusted_oauth_redirect_uri(redirect_uri):
-                effective_cid = client_id or f"mcp_{secrets.token_hex(16)}"
-                client_name = _detect_oauth_client_name([redirect_uri], effective_cid)
-                _save_oauth_client(effective_cid, "", client_name, [redirect_uri])
-                client_id = effective_cid
-                client_info = {"client_id": client_id, "client_name": client_name, "redirect_uris": [redirect_uri]}
-            else:
-                return JSONResponse({"error": "invalid_client", "error_description": "Unknown client_id for non-trusted redirect URI."}, status_code=400)
+            # Auto-register unknown client_id when redirect_uri is trusted
+            effective_cid = client_id or f"mcp_{secrets.token_hex(16)}"
+            client_name = _detect_oauth_client_name([redirect_uri], effective_cid)
+            _save_oauth_client(effective_cid, "", client_name, [redirect_uri])
+            client_id = effective_cid
+            client_info = {"client_id": client_id, "client_name": client_name, "redirect_uris": [redirect_uri]}
         else:
             client_name = client_info.get("client_name", "Mammouth AI")
+            registered_uris = client_info.get("redirect_uris", [])
+            if registered_uris and not _redirect_uri_matches(redirect_uri, registered_uris):
+                expanded = _extend_public_client_redirect_uris(client_id, client_info, redirect_uri)
+                if not _redirect_uri_matches(redirect_uri, expanded):
+                    logger.warning(
+                        "OAuth GET /oauth/authorize rejected redirect_uri mismatch (client_id=%s)",
+                        client_id,
+                    )
+                    return JSONResponse(
+                        {"error": "invalid_request", "error_description": "redirect_uri does not match any registered URI for this client."},
+                        status_code=400
+                    )
 
+        req_scope = str(params.get("scope", "mcp") or "mcp").strip() or "mcp"
         return _render_consent_page(request, client_name, {
             "client_id": client_id,
             "redirect_uri": redirect_uri,
@@ -2725,7 +3274,7 @@ async def oauth_authorize(request: Request):
             "state": state,
             "code_challenge": code_challenge,
             "code_challenge_method": code_challenge_method,
-            "scope": params.get("scope", "mcp"),
+            "scope": req_scope,
             "resource": params.get("resource", ""),
         })
 
@@ -2738,6 +3287,7 @@ async def oauth_authorize(request: Request):
         # No fallback to form fields: without a valid CSRF token the consent is rejected.
         csrf_params = _consume_oauth_csrf_token(csrf_token)
         if not csrf_params:
+            logger.warning("OAuth POST /oauth/authorize rejected: invalid or expired CSRF token")
             return JSONResponse(
                 {"error": "invalid_request", "error_description": "Invalid or expired CSRF token. Please restart the authorization flow."},
                 status_code=403
@@ -2749,34 +3299,40 @@ async def oauth_authorize(request: Request):
         state = csrf_params.get("state", "")
         code_challenge = csrf_params.get("code_challenge", "")
         code_challenge_method = csrf_params.get("code_challenge_method", "S256")
+        granted_scope = str(csrf_params.get("scope", "mcp") or "mcp").strip() or "mcp"
 
         if not redirect_uri:
             redirect_uri = "https://mammouth.ai/api/mcp/oauth/callback"
 
-        # H-2: Validate redirect_uri against registered client URIs (normalized without trailing slashes)
+        # H-2: Validate redirect_uri against registered client URIs (including RFC 8252 loopback ports and trusted public rotation)
         if client_id:
             client_data = _get_oauth_client(client_id)
             if client_data:
                 registered_uris = client_data.get("redirect_uris", [])
-                norm_redirect = redirect_uri.rstrip("/")
-                norm_registered = [u.rstrip("/") for u in registered_uris]
-                if registered_uris and norm_redirect not in norm_registered:
-                    return JSONResponse(
-                        {"error": "invalid_request", "error_description": "redirect_uri does not match any registered URI for this client."},
-                        status_code=400
-                    )
+                if registered_uris and not _redirect_uri_matches(redirect_uri, registered_uris):
+                    expanded = _extend_public_client_redirect_uris(client_id, client_data, redirect_uri)
+                    if not _redirect_uri_matches(redirect_uri, expanded):
+                        logger.warning(
+                            "OAuth POST /oauth/authorize rejected redirect_uri mismatch (client_id=%s)",
+                            client_id,
+                        )
+                        return JSONResponse(
+                            {"error": "invalid_request", "error_description": "redirect_uri does not match any registered URI for this client."},
+                            status_code=400
+                        )
 
         delim = "&" if "?" in redirect_uri else "?"
         issuer_url = _get_base_url(request).rstrip("/")
 
         if action == "allow":
-            # Proof of ownership: only someone who knows this Defroster's API token may grant access.
+            # Proof of ownership: only someone who knows this Defrostr instance's API token may grant access.
             # Without this check anyone who learns the public tunnel URL could approve their own client.
             client_ip = _request_client_ip(request)
             now = time.time()
             is_locked, remaining = _is_ip_locked_out(client_ip, now)
-            client_name = (_get_oauth_client(client_id) or {}).get("client_name", "Mammouth AI") if client_id else "Mammouth AI"
+            client_name = (_get_oauth_client(client_id) or {}).get("client_name", "MCP Client") if client_id else "MCP Client"
             if is_locked:
+                logger.warning("OAuth consent blocked due to IP lockout (%s)", client_ip)
                 return _render_consent_page(request, client_name, csrf_params,
                                             f"Too many failed attempts. Please try again in {int(remaining) + 1}s.")
             owner_token = str(form.get("owner_token", "") or "").strip()
@@ -2786,11 +3342,12 @@ async def oauth_authorize(request: Request):
             if enforce_auth:
                 if not owner_token or not expected_token or not secrets.compare_digest(owner_token, expected_token):
                     _record_failed_auth(client_ip, now)
+                    logger.warning("OAuth consent rejected: invalid owner API token from %s", client_ip)
                     return _render_consent_page(request, client_name, csrf_params,
-                                                "Incorrect or missing API token. You can find the token in the Defroster Cockpit.")
+                                                "Incorrect or missing API token. You can find the token in the Defrostr Cockpit.")
             _record_successful_auth(client_ip)
             code = f"mc_{secrets.token_urlsafe(32)}"
-            _save_oauth_code(code, client_id, redirect_uri, code_challenge, code_challenge_method, time.time() + 600)
+            _save_oauth_code(code, client_id, redirect_uri, code_challenge, code_challenge_method, time.time() + 600, scope=granted_scope)
             target = f"{redirect_uri}{delim}code={urllib.parse.quote(code)}"
             if state:
                 target += f"&state={urllib.parse.quote(state)}"
@@ -2849,11 +3406,13 @@ async def oauth_token(request: Request):
 
         code_data = _get_and_consume_oauth_code(code)
         if not code_data:
+            logger.warning("OAuth /oauth/token rejected: invalid_grant (unknown, used, or expired code)")
             return JSONResponse({"error": "invalid_grant", "error_description": "Invalid or expired authorization code"}, status_code=400)
 
         # F-09 Fix: Verify client_id matches the code's bound client_id
         code_client_id = code_data.get("client_id", "")
         if code_client_id and client_id and not secrets.compare_digest(client_id, code_client_id):
+            logger.warning("OAuth /oauth/token rejected: client_id mismatch")
             return JSONResponse({"error": "invalid_grant", "error_description": "client_id does not match the authorization code"}, status_code=400)
         effective_client_id = client_id or code_client_id
 
@@ -2861,6 +3420,7 @@ async def oauth_token(request: Request):
         code_redirect = code_data.get("redirect_uri", "")
         if redirect_uri and code_redirect:
             if redirect_uri.rstrip("/") != code_redirect.rstrip("/"):
+                logger.warning("OAuth /oauth/token rejected: redirect_uri mismatch (client_id=%s)", effective_client_id or "<none>")
                 return JSONResponse({"error": "invalid_grant", "error_description": "redirect_uri mismatch"}, status_code=400)
 
         # Verify client_secret only if supplied (confidential clients vs public PKCE clients)
@@ -2868,19 +3428,23 @@ async def oauth_token(request: Request):
             client_info = _get_oauth_client(effective_client_id)
             if client_info and client_info.get("client_secret"):
                 if not secrets.compare_digest(client_secret, client_info["client_secret"]):
+                    logger.warning("OAuth /oauth/token rejected: invalid client_secret (client_id=%s)", effective_client_id)
                     return JSONResponse({"error": "invalid_client", "error_description": "Invalid client_secret"}, status_code=401)
 
         # F-01/F-09 Fix: PKCE is mandatory — reject codes without a challenge
         challenge = code_data.get("code_challenge", "")
         method = code_data.get("code_challenge_method", "S256")
         if not challenge:
+            logger.warning("OAuth /oauth/token rejected: missing PKCE code_challenge (client_id=%s)", effective_client_id or "<none>")
             return JSONResponse({"error": "invalid_grant", "error_description": "PKCE code_challenge was not provided during authorization"}, status_code=400)
         if not _verify_pkce(code_verifier, challenge, method):
+            logger.warning("OAuth /oauth/token rejected: PKCE verification failed (client_id=%s method=%s)", effective_client_id or "<none>", method)
             return JSONResponse({"error": "invalid_grant", "error_description": "PKCE verification failed"}, status_code=400)
 
         access_token = f"mcp_at_{secrets.token_urlsafe(32)}"
         refresh_token = f"mcp_rt_{secrets.token_urlsafe(32)}"
         expires_in = 2592000  # 30 days
+        granted_scope = str(code_data.get("scope") or "mcp").strip() or "mcp"
         try:
             _save_oauth_token(access_token, refresh_token, effective_client_id, time.time() + expires_in)
         except Exception as ex:
@@ -2895,7 +3459,7 @@ async def oauth_token(request: Request):
                 "token_type": "Bearer",
                 "expires_in": expires_in,
                 "refresh_token": refresh_token,
-                "scope": "mcp"
+                "scope": granted_scope,
             },
             headers={"Cache-Control": "no-store", "Pragma": "no-cache"}
         )
@@ -2904,6 +3468,7 @@ async def oauth_token(request: Request):
         refresh_token = body.get("refresh_token", "")
         new_tokens = _refresh_oauth_token(refresh_token)
         if not new_tokens:
+            logger.warning("OAuth /oauth/token rejected: invalid or expired refresh_token")
             return JSONResponse({"error": "invalid_grant", "error_description": "Invalid or expired refresh token"}, status_code=400)
         return JSONResponse(new_tokens, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
@@ -2930,12 +3495,17 @@ DEFAULT_ALLOWED_ORIGINS = [
     "https://oauth-redirect-sandbox.googleusercontent.com",
     "https://oauth-redirect-test.googleusercontent.com",
     "https://vertexaisearch.cloud.google.com",
+    "https://chat.qwen.ai",
+    "https://qwen.ai",
+    "https://chat.mistral.ai",
+    "https://grok.com",
+    "https://huggingface.co",
     "http://localhost",
     "http://127.0.0.1",
     "http://localhost:3000",
     "http://localhost:8742"
 ]
-DEFAULT_ALLOW_ORIGIN_REGEX = r"^https://(?:([a-zA-Z0-9.-]+\.)?(mammouth\.ai|chatgpt\.com|openai\.com|oaiusercontent\.com|claude\.ai|anthropic\.com|claude\.com)|gemini\.google\.com|oauth-redirect(?:-sandbox|-test)?\.googleusercontent\.com|vertexaisearch\.cloud\.google\.com)$|^http://(localhost|127\.0\.0\.1)(:\d+)?$"
+DEFAULT_ALLOW_ORIGIN_REGEX = r"^https://(?:([a-zA-Z0-9.-]+\.)?(mammouth\.ai|chatgpt\.com|openai\.com|oaiusercontent\.com|claude\.ai|anthropic\.com|claude\.com|qwen\.ai|qianwen\.com|qwenlm\.ai|mistral\.ai|grok\.com|x\.ai|huggingface\.co)|gemini\.google\.com|oauth-redirect(?:-sandbox|-test)?\.googleusercontent\.com|vertexaisearch\.cloud\.google\.com)$|^http://(localhost|127\.0\.0\.1)(:\d+)?$"
 
 
 def is_allowed_origin(
@@ -2943,7 +3513,7 @@ def is_allowed_origin(
     allowed_origins: list[str] | None = None,
     allow_origin_regex: str | None = None
 ) -> bool:
-    """Check if an Origin header is permitted under allowed_origins or allow_origin_regex."""
+    """Check if an Origin header is permitted under allowed_origins, extra OAuth hosts, or allow_origin_regex."""
     if not origin or not isinstance(origin, str):
         return False
     clean_origin = origin.strip()
@@ -2957,6 +3527,13 @@ def is_allowed_origin(
             allowed_origins = DEFAULT_ALLOWED_ORIGINS
     if clean_origin in allowed_origins:
         return True
+    try:
+        parsed_origin = urllib.parse.urlparse(clean_origin)
+        if parsed_origin.scheme == "https" and (parsed_origin.hostname or "").lower() in _get_extra_oauth_redirect_hosts():
+            if not parsed_origin.path and not parsed_origin.params and not parsed_origin.query and not parsed_origin.fragment and parsed_origin.port is None:
+                return True
+    except Exception:
+        pass
     pattern = allow_origin_regex or DEFAULT_ALLOW_ORIGIN_REGEX
     try:
         if re.match(pattern, clean_origin, re.IGNORECASE):
@@ -2995,7 +3572,7 @@ class SecurityAndAuthMiddleware:
             client_ip = _resolve_client_ip((scope.get("client") or ("unknown", 0))[0], header_map)
             method = scope.get("method", "GET")
             path = scope.get("path", "/")
-            clean_path = "/" + path.lstrip("/")
+            clean_path = "/" + path.strip("/")
 
             # Wrapped send to inject standard security response headers (L-05)
             async def send_with_security_headers(message):
@@ -3017,7 +3594,7 @@ class SecurityAndAuthMiddleware:
                     )
                     if is_oauth_consent:
                         if b"content-security-policy" not in existing_keys:
-                            headers.append((b"content-security-policy", b"frame-ancestors 'self' https://mammouth.ai https://*.mammouth.ai https://chatgpt.com https://*.chatgpt.com https://openai.com https://*.openai.com https://claude.ai https://*.claude.ai https://anthropic.com https://*.anthropic.com https://claude.com https://*.claude.com https://gemini.google.com https://oauth-redirect.googleusercontent.com https://oauth-redirect-sandbox.googleusercontent.com https://oauth-redirect-test.googleusercontent.com https://vertexaisearch.cloud.google.com"))
+                            headers.append((b"content-security-policy", _build_oauth_csp_header()))
                     else:
                         if b"x-frame-options" not in existing_keys:
                             headers.append((b"x-frame-options", b"DENY"))
@@ -3035,7 +3612,7 @@ class SecurityAndAuthMiddleware:
                     if message.get("status") == 401 and b"www-authenticate" not in existing_keys:
                         base_meta_url = _resolve_base_url(header_map)
                         meta_subpath = f"/.well-known/oauth-protected-resource{clean_path}" if clean_path in ("/mcp", "/sse") else "/.well-known/oauth-protected-resource"
-                        headers.append((b"www-authenticate", f'Bearer realm="MammouthDefroster9000", resource_metadata="{base_meta_url}{meta_subpath}", scope="mcp"'.encode("latin1")))
+                        headers.append((b"www-authenticate", f'Bearer realm="Defrostr", resource_metadata="{base_meta_url}{meta_subpath}", scope="mcp"'.encode("latin1")))
                     message["headers"] = headers
                 await send(message)
 
@@ -3199,8 +3776,22 @@ def build_app(token: str | None = None):
         async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
             if scope["type"] == "http":
                 method = scope.get("method", "GET")
+                path = scope.get("path", "/")
+                clean_path = "/" + path.strip("/")
                 qs = scope.get("query_string", b"").decode("latin1")
                 if method == "GET":
+                    headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
+                    accept = headers.get("accept", "").lower()
+                    # Delegate Streamable HTTP GET /mcp probes/streams instead of hijacking them as legacy SSE.
+                    is_streamable_get = clean_path == "/mcp" and (
+                        "mcp-session-id" in headers
+                        or "mcp-protocol-version" in headers
+                        or "application/json" in accept
+                        or ("text/event-stream" not in accept and accept not in ("", "*/*"))
+                    )
+                    if is_streamable_get:
+                        await self.fallback_app(scope, receive, send)
+                        return
                     async with self.transport.connect_sse(scope, receive, send) as streams:
                         for sid_uuid in list(self.transport._read_stream_writers.keys()):
                             record_authenticated_sse_session(sid_uuid.hex)
@@ -3321,8 +3912,13 @@ def build_app(token: str | None = None):
             except Exception:
                 pass
 
-    # CORS settings: Allow Mammouth AI, Claude Code / Anthropic, and localhost origins
-    configured_origins = server_cfg.get("allowed_origins", DEFAULT_ALLOWED_ORIGINS)
+    # CORS settings: Allow Mammouth AI, Claude Code / Anthropic, configured extra hosts, and localhost origins
+    raw_origins = list(server_cfg.get("allowed_origins", DEFAULT_ALLOWED_ORIGINS))
+    configured_origins = list(raw_origins)
+    for host in _get_extra_oauth_redirect_hosts():
+        origin = f"https://{host}"
+        if origin not in configured_origins:
+            configured_origins.append(origin)
     allow_origin_regex = server_cfg.get("allow_origin_regex", DEFAULT_ALLOW_ORIGIN_REGEX)
     allow_query_token = bool(server_cfg.get("allow_query_token", False))
 

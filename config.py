@@ -1,12 +1,14 @@
-import json
 import copy
+import ipaddress
+import json
+import logging
 import os
+import re
+import secrets
 import socket
+import sys
 import threading
 import time
-import secrets
-import sys
-import logging
 from pathlib import Path
 from typing import Any
 
@@ -48,9 +50,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "https://oauth-redirect-sandbox.googleusercontent.com",
             "https://oauth-redirect-test.googleusercontent.com",
             "https://vertexaisearch.cloud.google.com",
+            "https://chat.qwen.ai",
+            "https://qwen.ai",
+            "https://chat.mistral.ai",
+            "https://grok.com",
+            "https://huggingface.co",
             "http://localhost",
             "http://127.0.0.1"
         ],
+        "extra_oauth_redirect_hosts": [],  # Additional exact HTTPS OAuth redirect hostnames (no wildcards)
         "workspace_root": "./workspace",
         "enforce_workspace_sandbox": True, # Secure by Default: Sandboxed to workspace
         "protect_secret_files": True,      # Secure by Default: file_read/file_search_text skip .env, tokens, credentials, oauth.db
@@ -61,7 +69,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "custom_public_url": "",
         "cloudflare_custom_url": "",
         "ngrok_custom_url": "",
-        "appearance_mode": "System",       # Options: "System", "Dark", "Light"
+        "appearance_mode": "Dark",         # Options: "System", "Dark", "Light"
+        "modern_ui": True,                 # v0.9.7: Modern WebView2 Cockpit Shell (False = classic Tkinter UI)
         "allow_admin_shell": False,        # Secure by Default: Read-Only shell commands only
         "allow_shell_downloads": False,    # Secure by Default: Block shell HTTP/download commands (irm, iwr, curl, wget)
         "enable_tls": False,               # Opt-in for LAN HTTPS
@@ -77,7 +86,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "screen_copilot_hotkey": "Ctrl+Shift+Space",
         "smart_clipboard_hotkey_enabled": True, # Global hotkey (Ctrl+Shift+K) for smart clipboard quick actions
         "smart_clipboard_hotkey": "Ctrl+Shift+K",
-        "tool_profile": "mammouth_safe"         # Active Tool Profile: "mammouth_safe", "developer", "web_vision", "automation", "all", "custom"
+        "tool_profile": "mammouth_safe",        # Active Tool Profile: "mammouth_safe", "developer", "web_vision", "automation", "all", "custom"
+        "tool_allowlist": None,  # None uses profile defaults; [] disables all MCP tools.
+        "max_result_chars": 20000,              # v0.9.6: tool answers above this are cut with an explicit truncated marker (0 = no cap)
+        "structured_content": False,            # v0.9.6: also send MCP structuredContent (duplicates the JSON text; off saves ~50% of every dict answer)
+        "tool_listing": "compact"               # v0.9.6: "full" (legacy schemas) | "compact" (default, slim schemas) | "lazy" (catalog + execute + tab tools only)
     },
     "modules": {
 
@@ -88,8 +101,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
         "tasks_kanban": {
             "enabled": True,
+            "auto_track_chat_tasks": True,
             "name": "Task & Kanban Board",
-            "description": "Persistent task tracking and project management (todo, in_progress, done)."
+            "description": "Persistent task tracking and project management (todo, in_progress, done, blocked)."
         },
         "task_scheduler": {
             "enabled": True,
@@ -162,6 +176,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "name": "Claude Code CLI & Cloud Sessions",
             "description": "Claude Code CLI agent & cloud sessions: .mcp.json sync, public tunnel bridge, terminal launcher, and cloud execution."
         },
+        "unreal_viewport": {
+            "enabled": True,
+            "name": "Unreal Engine Viewport Awareness",
+            "description": "Camera, crosshair target, selection, visible actors, warnings and screenshot of the running Unreal Editor (ViewportContext plugin, 127.0.0.1 only)."
+        },
         "tab_control": {
             "enabled": False,  # Opt-in: lets MCP clients type into and read the signed-in embedded chat tabs
             "name": "Chat Tab Control",
@@ -231,11 +250,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
 TOOL_PROFILES: dict[str, dict[str, Any]] = {
     "mammouth_safe": {
         "id": "mammouth_safe",
-        "name": "Mammouth Chat Safe",
-        "label": "🛡️ Mammouth Chat Safe (22 Tools - Recommended)",
-        "description": "Recommended lean default for web chats. Core files, shell, browser, desktop vision/input, memory & scheduler (~4,250 tokens).",
+        "name": "Web Chat Safe",
+        "label": "🛡️ Web Chat Safe (22 Tools - Recommended)",
+        "description": "Recommended lean default for web chats. Core files, shell, browser, desktop vision/input, memory & scheduler (~2,330 tokens).",
         "icon": "🛡️",
-        "token_estimate": 4250,
+        "token_estimate": 2330,
         "tools": [
             "defroster_catalog",
             "defroster_health_check",
@@ -265,9 +284,9 @@ TOOL_PROFILES: dict[str, dict[str, Any]] = {
         "id": "developer",
         "name": "Developer & Scripting",
         "label": "💻 Developer & Scripting (20 Tools)",
-        "description": "File editing & grep, local RAG code search, shell/background processes, vision, diagnostics, and CLI agents (~3,810 tokens).",
+        "description": "File editing & grep, local RAG code search, shell/background processes, vision, diagnostics, and CLI agents (~2,040 tokens).",
         "icon": "💻",
-        "token_estimate": 3810,
+        "token_estimate": 2040,
         "tools": [
             "defroster_catalog",
             "defroster_health_check",
@@ -295,9 +314,9 @@ TOOL_PROFILES: dict[str, dict[str, Any]] = {
         "id": "web_vision",
         "name": "Web & Vision",
         "label": "👁️ Web & Vision (12 Tools)",
-        "description": "Consolidated Playwright browser control, desktop screen capture, mouse/keyboard input, and memory (~2,820 tokens).",
+        "description": "Consolidated Playwright browser control, desktop screen capture, mouse/keyboard input, and memory (~1,520 tokens).",
         "icon": "👁️",
-        "token_estimate": 2820,
+        "token_estimate": 1520,
         "tools": [
             "defroster_catalog",
             "defroster_execute_tool",
@@ -317,9 +336,9 @@ TOOL_PROFILES: dict[str, dict[str, Any]] = {
         "id": "automation",
         "name": "Tasks & Automation",
         "label": "⏱️ Tasks & Automation (15 Tools)",
-        "description": "Scheduled recurring triggers, chat tab control, Kanban board, local shell, and persistent memory (~2,660 tokens).",
+        "description": "Scheduled recurring triggers, chat tab control, Kanban board, local shell, and persistent memory (~1,480 tokens).",
         "icon": "⏱️",
-        "token_estimate": 2660,
+        "token_estimate": 1480,
         "tools": [
             "defroster_catalog",
             "defroster_execute_tool",
@@ -340,11 +359,11 @@ TOOL_PROFILES: dict[str, dict[str, Any]] = {
     },
     "all": {
         "id": "all",
-        "name": "Full Defroster (All Enabled Modules)",
-        "label": "⚡ Full Defroster (All 48 Tools)",
-        "description": "Exposes all active streamlined tools across all enabled modules (~7,380 default / ~9,160 max tokens, down 43% from 16k+).",
+        "name": "Full Defrostr (All Enabled Modules)",
+        "label": "⚡ Full Defrostr (All 49 Tools)",
+        "description": "Exposes all active streamlined tools across all enabled modules (~5,240 tokens with every module on; ~620 with server.tool_listing 'lazy').",
         "icon": "⚡",
-        "token_estimate": 9160,
+        "token_estimate": 5240,
         "tools": []
     },
     "custom": {
@@ -357,6 +376,67 @@ TOOL_PROFILES: dict[str, dict[str, Any]] = {
         "tools": []
     }
 }
+
+
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def normalize_extra_oauth_redirect_hosts(raw: Any) -> tuple[list[str], list[str]]:
+    """Parse and fail-close validate custom HTTPS OAuth redirect hostnames.
+
+    Accepts a sequence or comma/whitespace-separated string of exact DNS
+    hostnames (no wildcards, schemes, paths, ports, or raw IP literals).
+    Returns ``(valid_hosts, invalid_entries)`` deduplicated in input order.
+    """
+    if raw is None:
+        return [], []
+    if isinstance(raw, str):
+        tokens = [tok for tok in re.split(r"[\s,;]+", raw.strip()) if tok]
+    elif isinstance(raw, (list, tuple, set)):
+        tokens = []
+        invalid_non_str: list[str] = []
+        for item in raw:
+            if isinstance(item, str):
+                cleaned = item.strip()
+                if cleaned:
+                    tokens.append(cleaned)
+            elif item is not None:
+                invalid_non_str.append(str(item))
+        if invalid_non_str and not tokens:
+            return [], invalid_non_str
+    else:
+        return [], [str(raw)]
+
+    valid: list[str] = []
+    invalid: list[str] = list(invalid_non_str) if isinstance(raw, (list, tuple, set)) else []
+    seen: set[str] = set()
+
+    for token in tokens:
+        host = token.strip().lower().rstrip(".")
+        if (
+            not host
+            or len(host) > 253
+            or any(ch in host for ch in ("*", "/", "\\", "?", "#", "@", ":", " "))
+            or "." not in host
+        ):
+            invalid.append(token)
+            continue
+        try:
+            ipaddress.ip_address(host.strip("[]"))
+            invalid.append(token)
+            continue
+        except ValueError:
+            pass
+        labels = host.split(".")
+        tld = labels[-1]
+        if not all(_DNS_LABEL_RE.match(lbl) for lbl in labels) or not (tld.isalpha() and len(tld) >= 2 or tld.startswith("xn--")):
+            invalid.append(token)
+            continue
+        if host not in seen:
+            seen.add(host)
+            valid.append(host)
+
+    return valid, invalid
 
 
 def get_tool_profile(profile_id: str | None = None) -> dict[str, Any]:
@@ -384,7 +464,7 @@ def _encrypt_dpapi(data_str: str) -> str:
         raise RuntimeError("DPAPI is unavailable. Plaintext fallback is strictly prohibited.")
     try:
         data_bytes = data_str.encode('utf-8')
-        encrypted = win32crypt.CryptProtectData(data_bytes, "Mammouth_Token", None, None, None, 0)
+        encrypted = win32crypt.CryptProtectData(data_bytes, "Defrostr_Token", None, None, None, 0)
         return "dpapi:" + base64.b64encode(encrypted).decode('ascii')
     except Exception as ex:
         raise RuntimeError(f"DPAPI encryption failed: {ex}") from ex
@@ -495,6 +575,8 @@ def _read_config_from_disk() -> dict[str, Any]:
 
     # Ensure retired modules are clean
     cfg["modules"].pop("unreal_engine", None)
+    valid_extra_hosts, _ = normalize_extra_oauth_redirect_hosts(cfg["server"].get("extra_oauth_redirect_hosts"))
+    cfg["server"]["extra_oauth_redirect_hosts"] = valid_extra_hosts
 
     # Only generate a token if explicitly empty / missing on disk
     if not cfg["server"].get("api_token") and not token_was_present:

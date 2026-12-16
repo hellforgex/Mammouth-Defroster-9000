@@ -1,24 +1,24 @@
 <p align="center">
-  <img src="assets/banner.png" alt="Mammouth Defroster 9000 Banner" width="100%">
+  <img src="assets/banner.png" alt="Defrostr Banner" width="100%">
 </p>
 
 <p align="center">
   <a href="https://github.com/hellforgex/Mammouth-Defroster-9000/releases"><img src="https://img.shields.io/github/v/release/hellforgex/Mammouth-Defroster-9000?include_prereleases&label=Release&color=blueviolet" alt="Release"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white" alt="Platform">
-  <img src="https://img.shields.io/badge/Tools-42%20Streamlined%20in%2016%20Modules-0284C7" alt="Tools">
+  <img src="https://img.shields.io/badge/Tools-49%20Streamlined%20in%2018%20Modules-0284C7" alt="Tools">
   <img src="https://img.shields.io/badge/MCP-FastMCP%20%7C%20SSE%20%2B%20HTTP-purple" alt="MCP">
   <img src="https://img.shields.io/badge/License-MIT-F59E0B" alt="License">
 </p>
 
-<h3 align="center">🦣 Thawing 10,000 years of frozen Windows automation power for ChatGPT, Claude, Gemini, &amp; <a href="https://mammouth.ai">Mammouth.ai</a>. 🔥</h3>
+<h3 align="center">❄️ Thawing 10,000 years of frozen Windows automation power for ChatGPT, Claude, Gemini, &amp; <a href="https://mammouth.ai">Mammouth.ai</a>. 🔥</h3>
 
-**Defrostr (formerly Mammouth Defroster 9000)** is a multi-provider desktop cockpit and MCP server that connects **ChatGPT**, **Claude**, **Google Gemini**, and **[Mammouth.ai](https://mammouth.ai)** to your Windows PC. Your assistant can look at your screen (with your consent), drive mouse and keyboard, work on files in a sandboxed workspace, automate a browser, manage SSH hosts, check your hardware and run CLI coding agents — and you choose in **Settings** which provider tabs appear in the cockpit and manage all security controls in the dedicated **Security** tab.
+**Defrostr** is a multi-provider desktop cockpit and MCP server that connects **ChatGPT**, **Claude**, **Google Gemini**, and **[Mammouth.ai](https://mammouth.ai)** to your Windows PC. Your assistant can look at your screen (with your consent), drive mouse and keyboard, work on files in a sandboxed workspace, automate a browser, manage SSH hosts, check your hardware and run CLI coding agents — and you choose in **Settings** which provider tabs appear in the cockpit and manage all security controls in the dedicated **Security** tab.
 
 <p align="center">
   <img src="assets/cockpit_dark.png" alt="Cockpit dashboard (dark mode)" width="95%">
 </p>
 
-**Contents:** [Quickstart](#-quickstart) · [Connect to ChatGPT, Claude, Gemini or Mammouth.ai](#-connect-to-chatgpt-claude-gemini-or-mammouthai) · [Exposure modes](#-exposure-modes) · [Safety defaults](#%EF%B8%8F-safety-defaults) · [What's new](#-whats-new-in-v092-cumulative-since-v082) · [Modules](#%EF%B8%8F-modules--tools) · [FAQ](#-faq) · [Developers](#-for-developers) · [Disclaimer](#%EF%B8%8F-disclaimer)
+**Contents:** [Quickstart](#-quickstart) · [Connect to ChatGPT, Claude, Gemini or Mammouth.ai](#-connect-to-chatgpt-claude-gemini-or-mammouthai) · [Exposure modes](#-exposure-modes) · [Safety defaults](#%EF%B8%8F-safety-defaults) · [What's new](#-whats-new-in-v097) · [Modules](#%EF%B8%8F-modules--tools) · [FAQ](#-faq) · [Developers](#-for-developers) · [Disclaimer](#%EF%B8%8F-disclaimer)
 
 ---
 
@@ -26,12 +26,21 @@
 
 No Python, Git or terminal needed — the release is a self-contained package.
 
-1. **Download** [`MammouthDefroster9000-v0.9.2-windows-x64.zip`](https://github.com/hellforgex/Mammouth-Defroster-9000/releases/latest) (~133 MB).
-2. **Extract** it anywhere, e.g. `C:\MammouthDefroster9000`.
-3. **Start** `start_gui.bat` (or `MammouthDefroster9000.exe`).
+For an AI assistant joining your session, share the [Defrostr quick start for AI assistants](assets/DEFROSTR_QUICKSTART.md). Review it before sharing; there is no need to attach account credentials or copy your configuration.
+
+1. **Download** [`Defrostr-v0.9.7-windows-x64.zip`](https://github.com/hellforgex/Mammouth-Defroster-9000/releases/latest) (~133 MB).
+2. **Extract** it anywhere, e.g. `C:\Defrostr`.
+3. **Start** `start_gui.bat` (or `Defrostr.exe`).
 4. **Pick an exposure mode** ([see below](#-exposure-modes)) and click **`▶ Start Server`**.
 
 ---
+
+## Cockpit shortcuts and task handoffs
+
+- **Chat apps** opens enabled embedded providers or built-in internal WebView2 chat tabs (**Qwen Chat**, **Mistral Vibe Code Web**, **Grok**, and **HuggingChat**). Embedded third-party web-app tabs use isolated profiles and do not expose MCP automation or automatic MCP setup.
+- **Sections → Show shortcuts** saves which optional sections and built-in web-app tabs appear. Dashboard, Settings, and Security stay accessible. Existing embedded provider settings are unchanged.
+- **Sections → MCP tool selection** restricts the server to checked tools already allowed by the active profile and enabled modules. An empty selection disables all MCP tools. Use **Use profile defaults** to remove the restriction. Refresh the tool list in clients that cache it.
+- **Sections → Kanban handoff & cleanup** creates an editable draft for manual sharing and previews cleanup of done cards last updated more than your chosen number of days ago. Nothing is sent automatically, and deletion requires confirmation.
 
 ## 🔗 Connect to ChatGPT, Claude, Gemini or Mammouth.ai
 
@@ -50,14 +59,14 @@ No Python, Git or terminal needed — the release is a self-contained package.
 
 ### Claude (Web Connectors / OAuth 2.1)
 1. Start a public HTTPS tunnel (e.g., **Tailscale Funnel** or **Cloudflare Tunnel**) and click **`🟠 Claude URL`** on the Dashboard.
-2. In [Claude](https://claude.ai) open **Settings → Connectors → Add custom connector** and paste the copied `/mcp` URL (leave **OAuth Client ID & Secret** blank — Defroster uses Dynamic Client Registration + PKCE `S256`).
-3. Click **Connect**, enter your **Bearer API Key** from the Dashboard on Defroster's OAuth dialog, and click **Allow Access**.
+2. In [Claude](https://claude.ai) open **Settings → Connectors → Add custom connector** and paste the copied `/mcp` URL (leave **OAuth Client ID & Secret** blank — Defrostr uses Dynamic Client Registration + PKCE `S256`).
+3. Click **Connect**, enter your **Bearer API Key** from the Dashboard on Defrostr's OAuth dialog, and click **Allow Access**.
 4. Use the built-in **🟠 Claude Web** tab directly in the Cockpit with screenshots (`Ctrl+V`), global hotkeys, and scheduled tasks!
 
 ### ChatGPT (Developer Mode / MCP Connectors)
 1. Start a public HTTPS tunnel (e.g., **Tailscale Funnel** or **Cloudflare Tunnel**) and click **`🤖 ChatGPT URL`** on the Dashboard.
 2. In [ChatGPT](https://chatgpt.com) open **Settings → Apps & Connectors → Advanced settings → Developer mode** and create a new MCP Connector.
-3. Paste the copied `/mcp` URL and choose **OAuth** authentication — Defroster handles Dynamic Client Registration and OAuth 2.1 + PKCE (`S256`) automatically.
+3. Paste the copied `/mcp` URL and choose **OAuth** authentication — Defrostr handles Dynamic Client Registration and OAuth 2.1 + PKCE (`S256`) automatically.
 4. Use the built-in **🤖 ChatGPT Web** tab directly in the Cockpit with screenshots (`Ctrl+V`), global hotkeys, and scheduled tasks!
 
 ### Mammouth.ai
@@ -66,7 +75,7 @@ No Python, Git or terminal needed — the release is a self-contained package.
 
    | Field | Value |
    | :--- | :--- |
-   | Name | `Mammouth Defroster 9000` |
+   | Name | `Defrostr` |
    | Type | `SSE` (recommended) or `Streamable HTTP` |
    | URL | your endpoint, ending in `/sse` (or `/mcp` for Streamable HTTP) |
    | Bearer Token | your copied key |
@@ -101,7 +110,7 @@ Tunnels are **never started automatically** unless you enable `auto_tunnel` your
 | **Bearer token required** | Every endpoint enforces token authentication (`enforce_auth`). |
 | **Bound to `127.0.0.1`** | The server only listens locally until you choose an exposure mode (default port `8742`). |
 | **Workspace sandbox** | File tools are confined to `./workspace`. |
-| **Secret-file shield** | `file_read` and `file_search_text` block/skip `.env`, tokens, SSH keys, `oauth.db`, and Defroster `config.json` / `hosts.json` by default (`protect_secret_files`). |
+| **Secret-file shield** | `file_read` and `file_search_text` block/skip `.env`, tokens, SSH keys, `oauth.db`, and Defrostr `config.json` / `hosts.json` by default (`protect_secret_files`). |
 | **PowerShell & daemons off** | Shell execution is disabled until you switch it on in the GUI (`allow_shell_downloads` stays off unless explicitly enabled). |
 | **Web scraper off** | Disabled by default; when enabled, an SSRF shield blocks private networks and cloud metadata endpoints. |
 | **Screen consent gate** | Every screenshot needs your approval (once / session / revoke). The model cannot grant consent itself — those functions are not exposed as tools. |
@@ -112,7 +121,36 @@ Tunnels are **never started automatically** unless you enable `auto_tunnel` your
 
 ---
 
-## ✨ What's New in v0.9.3 (Cumulative since v0.8.2)
+## ✨ What's New in v0.9.7
+
+- **Modern WebView2 Cockpit Shell (`server.modern_ui: true`):** New HTML/CSS/JS cockpit interface (`modern_cockpit.py`, `cockpit_bridge.py`, `assets/cockpit_ui/`) with command palette (`Ctrl+K`), live telemetry, masked secret snapshots, Kanban board, and built-in chat apps (**Qwen Chat**, **Mistral Vibe Code Web**, **Grok**, **HuggingChat**). Classic CustomTkinter UI stays available via `modern_ui: false`.
+- **Unreal Engine Viewport Awareness (`unreal_viewport`):** New `integrations/unreal/ViewportContext` editor plugin and `unreal_viewport` MCP tool (`look`, `context`, `screenshot`, `log`, `status`, `127.0.0.1` only) — **18 modules / 49 streamlined tools**.
+- **OAuth 2.1 & Streamable HTTP Hardening:** Built-in OAuth support for Qwen, Mistral, Grok, and HuggingFace; exact HTTPS `server.extra_oauth_redirect_hosts` in **Security**; RFC 8252 loopback port rotation; proper `GET /mcp` Streamable HTTP routing; Qwen Desktop & CLI MCP sync (`qwen_integration.py`); and external Tailscale Funnel protection.
+- **MCP Tool Allowlist & Token-Lean Kanban:** Per-tool `server.tool_allowlist` filtering within active profiles/modules, compact `task_board` lists, automatic chat-task tracking, handoff drafts, and safe completed-card cleanup previews.
+
+## ✨ What's New in v0.9.6 (Cumulative since v0.8.2)
+
+- **Token Diet (v0.9.6):**
+  - `tools/list` is about 40 % smaller (same tools, names and parameters). `server.tool_listing` selects `compact` (default), `lazy` (only the catalog, `defroster_execute_tool` and the chat tab tools are advertised: 2.5 KB instead of 35 KB for the profile `all`; every tool stays callable) or `full` (previous schemas).
+  - `defroster_catalog {}` answers in about 1.5 KB (was 9.6 KB); `category`, `search`, `tool_schema` and `detailed` return more on request.
+  - Tool answers are sent once as compact JSON text (no second `structuredContent` copy unless `server.structured_content` is `true`), empty fields are dropped, and answers above `server.max_result_chars` (default 20,000) are shortened with explicit `truncated` markers.
+  - Summary-by-default for `task_schedule_manage list` (26 tasks: 39 KB → 2.8 KB; `get` or `full: true` for details) and `tabs_list`; optional `max_chars` on chat tab answers.
+
+## ✨ What's New in v0.9.5
+
+- **Scrollable top bar (v0.9.5):** the header scrolls horizontally with a thin scrollbar when the window is too narrow for all of its buttons, so nothing is cut off on small windows or at high display scaling.
+- **String tool arguments (v0.9.5):** `defroster_execute_tool` accepts `arguments` as a JSON object string for MCP clients that serialize nested parameters as strings.
+
+## ✨ What's New in v0.9.4
+
+
+- **Chat Tab Control Fixes (v0.9.4):**
+  - One central check (module enabled **and** tool listed in the active profile) for every Chat Tab Control call; hidden tab tools can no longer be called directly.
+  - The page bridge is bound to the tab's own origin and to the current page document; navigation invalidates everything, and every action is re-checked right before it happens.
+  - No late sends: deadlines start at enqueue, results say `not_sent` / `possibly_sent` / `confirmed_sent`, and an unconfirmed submission blocks further sends until `tab_read` has looked at the page.
+  - Reading real chat pages uses provider-specific selectors and only reports an answer when a new assistant turn has finished streaming; otherwise `unknown` / `unsupported_page` with selector diagnostics.
+
+## ✨ What's New in v0.9.3
 
 - **Chat Tab Control & Agent Hub First (v0.9.3):**
   - Six new MCP tools in the opt-in **Chat Tab Control** module (off by default): `tabs_list`, `tab_send`, `tab_wait_response`, `tab_read`, `broadcast` and `relay`. MCP clients can now send a prompt to an embedded chat tab (ChatGPT, Claude, Gemini, Mammouth or an Agent Hub agent), wait for the finished answer and read it back. One prompt per tab at a time (others queue), idempotent `request_id`, clear errors for signed-out tabs and timeouts.
@@ -131,7 +169,7 @@ Tunnels are **never started automatically** unless you enable `auto_tunnel` your
   - Added a dedicated **✨ Gemini Web** cockpit tab with an isolated `en-US` WebView2 profile (`./data/gemini_browser_profile`), launching directly at `https://gemini.google.com/devmode?hl=en` with sticky `?hl=en` routing and a toolbar **`🧪 DevMode`** shortcut so users in some countries with localized UI restrictions can unlock Gemini Developer Mode MCP connectors effortlessly.
   - Added exact Google Gemini OAuth 2.1 callback validation (`oauth-redirect.googleusercontent.com`, `oauth-redirect-sandbox.googleusercontent.com`, `oauth-redirect-test.googleusercontent.com`, `vertexaisearch.cloud.google.com`, `gemini.google.com`), CORS/CSP `frame-ancestors`, a **`✨ Gemini URL`** 1-click onboarding dialog, Quill editor prompt injection, and `gemini_web` scheduled task support.
 
-Since `v0.7.5`, Defroster has expanded into a multi-assistant cockpit with a streamlined 42-tool MCP architecture and tighter secret hygiene:
+Since `v0.7.5`, Defrostr has expanded into a multi-assistant cockpit with a streamlined tool architecture and tighter secret hygiene:
 
 - **Claude Connector Ergonomics & Secret Hygiene (v0.8.2):**
   - **Secret-file read protection (`protect_secret_files: true`):** `file_read` refuses credential/token files (`.env`, `credentials.json`, `gdrive_token.json`, `oauth.db`, SSH private keys, `config.json`, `hosts.json`) and `file_search_text` skips them while keeping `*.example` / `*.sample` templates readable.
@@ -154,7 +192,7 @@ Full history: [`CHANGELOG.md`](CHANGELOG.md) · [`RELEASE_NOTES.md`](RELEASE_NOT
   <img src="assets/cockpit_tools.png" alt="Module overview in the cockpit" width="95%">
 </p>
 
-17 switchable modules (45 module tools) plus 3 always-on core hub tools (`defroster_catalog`, `defroster_health_check`, `defroster_execute_tool`) = **48 streamlined tools**. Defaults as shipped in `config.example.json`.
+18 switchable modules (46 module tools) plus 3 always-on core hub tools (`defroster_catalog`, `defroster_health_check`, `defroster_execute_tool`) = **49 streamlined tools**. Defaults as shipped in `config.example.json`.
 
 | Module | Default | Tools | What it does | Canonical tools |
 | :--- | :---: | :---: | :--- | :--- |
@@ -170,6 +208,7 @@ Full history: [`CHANGELOG.md`](CHANGELOG.md) · [`RELEASE_NOTES.md`](RELEASE_NOT
 | 📑 Smart Clipboard | ✅ on | 1 | Clipboard read/write/clean and AI quick actions, hotkey `Ctrl+Shift+K` | `clipboard_manage` |
 | 📋 Tasks & Kanban | ✅ on | 1 | Task board with `todo` / `in_progress` / `done` / `blocked` | `task_board` |
 | 🤖 Claude Code CLI | ✅ on | 1 | Claude Code CLI & cloud sessions status, `.mcp.json` sync, terminal launcher and task runner | `claude_code` |
+| 🎮 Unreal Viewport | ✅ on | 1 | Camera, crosshair target, selected actors, warnings & screenshot from Unreal Editor (`127.0.0.1` only) | `unreal_viewport` |
 | 💻 PowerShell & Daemons | ⛔ off | 3 | PowerShell / cmd execution, `desktop_open`, and background processes — **not sandboxed** | `powershell_exec`, `desktop_open`, `process_manage` |
 | 🔑 PuTTY & SSH | ⛔ off | 3 | Run commands and transfer files on saved SSH hosts (plink / pscp), DPAPI-encrypted host store | `ssh_hosts`, `ssh_exec_command`, `ssh_transfer_file` |
 | 💻 Mammouth Code CLI | ⛔ off | 1 | Install/update, sync MCP config, launch terminal and run headless tasks with Mammouth Code CLI | `mammouth_code` |
@@ -194,7 +233,7 @@ Global hotkey to summon the cockpit: `Ctrl+Shift+M`.
 
 <details>
 <summary><b>Where does my data go?</b></summary>
-<p>MD-9000 has no telemetry and no server of its own. Tool results — including screenshots you approve — go only to the assistant you connected (ChatGPT, Claude, or Mammouth.ai) and from there to its model provider. With a tunnel, traffic also passes through that tunnel provider (Tailscale, Cloudflare or ngrok).</p>
+<p>Defrostr has no telemetry and no server of its own. Tool results — including screenshots you approve — go only to the assistant you connected (ChatGPT, Claude, Gemini, or Mammouth.ai) and from there to its model provider. With a tunnel, traffic also passes through that tunnel provider (Tailscale, Cloudflare or ngrok).</p>
 </details>
 
 <details>
@@ -218,7 +257,7 @@ cd Mammouth-Defroster-9000
 uv run gui.py
 
 # Headless server (console with live logs)
-.\MammouthDefroster9000-server.exe   # or .\start_server.bat
+.\Defrostr-server.exe   # or .\start_server.bat
 
 # Build GUI + CLI binaries and the release ZIP
 .\build.bat
@@ -227,17 +266,23 @@ uv run gui.py
 ### Project structure
 
 ```
-├── server.py              # FastMCP server: auth, CORS, tool registration
-├── gui.py                 # CustomTkinter desktop cockpit
+├── server.py              # FastMCP server: auth, OAuth 2.1, CORS, tool registration
+├── gui.py                 # CustomTkinter cockpit host
 ├── config.py              # Config manager, DPAPI token encryption
+├── result_diet.py         # Compact JSON serializer & result truncation
 ├── tray_manager.py        # System tray integration
 ├── modules/
+│   ├── modern_cockpit.py  # Modern WebView2 Cockpit Shell host
+│   ├── cockpit_bridge.py  # Loopback bridge for modern cockpit UI
+│   ├── agent_hub.py       # Self-hosted Agent Hub manager
 │   ├── browser_agent.py   # Playwright multi-browser agent
 │   ├── screen_capture.py  # Desktop vision + consent gate
 │   ├── desktop_input.py   # Win32 mouse & keyboard
 │   ├── claude_code.py     # Claude Code CLI & cloud session sync
 │   ├── mammouth_code.py   # Mammouth Code CLI integration
+│   ├── qwen_integration.py # Qwen Desktop & CLI OAuth MCP sync
 │   ├── google_drive.py    # Google Drive
+│   ├── unreal_viewport.py # Unreal Engine ViewportContext client
 │   ├── workspace_indexer.py  # Local FTS5 code search
 │   ├── smart_clipboard.py # Clipboard + quick actions
 │   ├── memory.py          # Long-term memory (SQLite)
@@ -248,14 +293,16 @@ uv run gui.py
 │   ├── putty_ssh.py       # PuTTY / plink / pscp
 │   ├── system_monitor.py  # Hardware & event logs
 │   ├── web_tools.py       # Web scraper with SSRF shield
-│   ├── embedded_browser.py  # WebView2 ChatGPT, Claude & Mammouth tabs in the cockpit
+│   ├── embedded_browser.py  # WebView2 AI provider tabs in the cockpit
+│   ├── tab_control.py     # Chat tab bridge & answer reader
 │   ├── global_hotkey.py   # Win32 global hotkeys
 │   └── updater.py         # Update check
+├── integrations/unreal/   # ViewportContext Unreal Editor plugin
 ├── config.example.json    # Template configuration (copy to config.json)
 ├── hosts.example.json     # Template SSH hosts
-├── build.bat · MammouthDefroster9000.spec   # PyInstaller build
+├── build.bat · Defrostr.spec   # PyInstaller build
 ├── start_gui.bat · start_server.bat
-└── assets/                # Banner, screenshots, icons
+└── assets/                # Banner, screenshots, icons, cockpit_ui/
 ```
 
 Security reports: see [`SECURITY.md`](SECURITY.md).

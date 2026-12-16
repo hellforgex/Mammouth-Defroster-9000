@@ -2,7 +2,62 @@
 
 > **Every AI. One Local Bridge. Zero Lock-In.** — Multi-AI Desktop Cockpit & FastMCP Server for **ChatGPT**, **Claude**, **Google Gemini**, and **Mammouth.ai**  
 > **Target OS:** Windows 11 / Windows 10 (x64)  
-> **Current Version:** **v0.9.3**
+> **Current Version:** **v0.9.7**
+
+---
+
+## 🚀 What's New in v0.9.7 — `Defrostr v0.9.7`
+
+> `v0.9.7` introduces the **Modern WebView2 Cockpit Shell**, **Unreal Engine Viewport Awareness**, **Qwen Desktop/CLI MCP sync**, **per-tool allowlist filtering**, and **OAuth 2.1 / Streamable HTTP hardening** across **18 modules (49 streamlined tools)**.
+
+| Area | What changed for you |
+| :--- | :--- |
+| 🖥️ **Modern Cockpit UI** | New WebView2 HTML/CSS/JS shell (`server.modern_ui: true`) with command palette (`Ctrl+K`), live telemetry, masked secret bridge, Kanban board, and built-in chat apps (**Qwen Chat**, **Mistral Vibe Code Web**, **Grok**, **HuggingChat**). |
+| 🎮 **Unreal Viewport** | New `unreal_viewport` module + `integrations/unreal/ViewportContext` plugin (`127.0.0.1:30180`) exposing `look`, `context`, `screenshot`, `log`, and `status` to connected AI assistants. |
+| 🔐 **OAuth 2.1 & HTTP** | Trusted OAuth hosts for Qwen, Mistral, Grok, and HuggingFace; exact HTTPS `server.extra_oauth_redirect_hosts`; RFC 8252 loopback port rotation; `GET /mcp` Streamable HTTP routing; `oauth_codes.scope` DB migration; and external Tailscale Funnel guard. |
+| 🧩 **Qwen & Agent Hub** | `qwen_integration.py` (Qwen Desktop `httpStream` & Qwen CLI OAuth sync) plus `Agent` vs `Web App` types in Agent Hub. |
+| 📋 **Tool Allowlist & Kanban** | `server.tool_allowlist` per-tool filtering, token-lean `task_board list`, automatic chat-task lifecycle tracking, handoff drafts, and safe completed-card cleanup previews. |
+
+---
+
+## 🚀 What's New in v0.9.6 — `Defrostr v0.9.6`
+
+> `v0.9.6` is the **Token Diet**: the tool list a client loads, the catalog and the tool answers are much smaller, without renaming any tool or parameter.
+
+| Area | What changed for you |
+| :--- | :--- |
+| 📋 **`tools/list`** | About −40 % in the default `compact` listing (same tools, names and parameters). `server.tool_listing: "lazy"` advertises only the catalog, `defroster_execute_tool` and the chat tab tools (2.5 KB for profile `all`, 0.8 KB for `mammouth_safe`); `"full"` restores the old schemas. |
+| 📚 **Catalog** | `defroster_catalog {}` is 1.5 KB instead of 9.6 KB (tool names per category). `category`, `search`, `tool_schema` and `detailed` give descriptions and schemas on request. |
+| 1️⃣ **Answers once** | Results are compact JSON text without a second `structuredContent` copy and without empty fields. `server.structured_content: true` restores the copy. |
+| ✂️ **Result cap** | `server.max_result_chars` (default 20,000, `0` = off) shortens oversized answers and marks them (`truncated`, `total_chars`, `next_offset`, `hint`). |
+| 🗂️ **Summaries** | `task_schedule_manage list` (26 tasks: 39 KB → 2.8 KB, `get` / `full: true` for details), `tabs_list` (2.7 KB → 1.0 KB), `max_chars` on tab answers, shorter event-log messages, a visible `file_search_text` limit. |
+| 🔢 **Token estimate** | Health check, catalog and cockpit show the size of the list the server really advertises. |
+
+Before/after numbers per tool: `RELEASE_BODY_v0.9.6.md`.
+
+---
+
+## 🚀 What's New in v0.9.5 — `v0.9.5 - Mammouth Defroster 9000` (Defrostr)
+
+> `v0.9.5` makes the top bar reachable on small windows and lets MCP clients that serialize nested parameters as strings call `defroster_execute_tool`.
+
+| Area | What changed for you |
+| :--- | :--- |
+| 🧭 **Scrollable top bar** | The header needs about 1,560 px. When the window is narrower (or the display scaling is high) a thin horizontal scrollbar appears and the mouse wheel scrolls the bar, so Zen, screenshot, provider shortcuts, theme, status and the power button are never cut off. On wide windows nothing changes. |
+| 🔧 **String tool arguments** | `defroster_execute_tool` also accepts `arguments` as a JSON object string. Malformed input returns a clear `Invalid 'arguments'` error; the profile gate and the recursion guard apply unchanged. |
+
+---
+
+## 🚀 What's New in v0.9.4 — `v0.9.4 - Mammouth Defroster 9000` (Defrostr)
+
+> `v0.9.4` hardens **Chat Tab Control** after an independent review and first tests on real chat pages: one central tool gate, outbound actions bound to the tab's own origin and page document, no late sends after a timeout, and answer detection that waits for a new, finished assistant turn.
+
+| Area | What changed for you |
+| :--- | :--- |
+| 🛡️ **Tool gate** | Tab tools that your tool profile does not list are refused on direct calls too (`defroster_execute_tool` already did). Optional `server.enforce_profile_on_direct_calls` applies this to all modules. |
+| 🔒 **Origin and navigation** | The bridge runs only on the tab's own HTTPS origin (plain HTTP only on loopback) and only for the document it was prepared for; navigations cancel pending work. |
+| ⏱️ **Delivery states** | `not_sent`, `possibly_sent`, `confirmed_sent` on every request; deadlines count from enqueue; ambiguous submissions fence the tab until `tab_read`. |
+| 📖 **Real pages** | Provider-specific selectors for ChatGPT, Claude and Gemini; `unknown` / `unsupported_page` plus structure diagnostics instead of empty answers. |
 
 ---
 

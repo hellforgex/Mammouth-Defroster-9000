@@ -1,5 +1,5 @@
 """
-Mammouth Defroster 9000 - Sovereign Workspace Memory & Semantic Code Search (Local RAG)
+Defrostr - Sovereign Workspace Memory & Semantic Code Search (Local RAG)
 Provides high-performance, offline SQLite FTS5 code search, AST/regex symbol extraction,
 and incremental workspace indexing with mtime tracking.
 Zero external API dependencies, fully sandboxed, fast on Windows 11.

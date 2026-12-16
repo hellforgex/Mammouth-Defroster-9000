@@ -413,6 +413,12 @@ def file_search_text(
                                     "content": line.strip()[:200]
                                 })
                                 if len(results) >= max_matches:
+                                    # v0.9.6: the cut is visible (it used to stop silently at the limit)
+                                    results.append({
+                                        "truncated": True,
+                                        "max_matches": max_matches,
+                                        "hint": "Match limit reached; raise max_matches or narrow directory_path/file_pattern.",
+                                    })
                                     return results
                 except Exception:
                     continue

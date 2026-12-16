@@ -6,7 +6,7 @@ import sys
 if sys.platform == "win32":
     try:
         import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("mammouth.defroster.9000")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("defrostr.app")
     except Exception:
         pass
     try:
@@ -28,6 +28,7 @@ import queue
 import threading
 import subprocess
 import webbrowser
+from collections import deque
 from datetime import datetime, timezone, timedelta, UTC  # noqa: F401
 from pathlib import Path
 from typing import Any
@@ -70,9 +71,19 @@ if (BASE_DIR / "mcpserv").exists() and str(BASE_DIR / "mcpserv") not in sys.path
 if (BASE_DIR / "modules").exists() and str(BASE_DIR / "modules") not in sys.path:
     sys.path.insert(0, str(BASE_DIR / "modules"))
 
-from config import load_config, save_config, get_lan_ip, generate_secure_token, _encrypt_dpapi, _decrypt_dpapi
+from config import (
+    load_config,
+    save_config,
+    get_lan_ip,
+    generate_secure_token,
+    normalize_extra_oauth_redirect_hosts,
+    _encrypt_dpapi,
+    _decrypt_dpapi,
+)
 from server import build_app
-from modules.embedded_browser import MammouthBrowserFrame
+from modules.embedded_browser import DefrostrBrowserFrame, MammouthBrowserFrame
+from modules.cockpit_bridge import CockpitBridge
+from modules.modern_cockpit import ModernCockpitFrame
 from modules.agent_hub import (
     AGENT_HUB_TAB_KEY,
     enabled_agents as agent_hub_enabled_agents,
@@ -229,7 +240,7 @@ if is_server_binary or "--server-only" in sys.argv or "--cli" in sys.argv or "--
 
 import customtkinter as ctk
 import tkinter as tk
-from tkinter import messagebox, filedialog
+from tkinter import messagebox, filedialog, simpledialog
 import httpx
 from PIL import Image as PILImage
 
@@ -245,29 +256,28 @@ ctk.set_default_color_theme("dark-blue")
 
 from modules.global_hotkey import register_global_hotkey, unregister_global_hotkey
 
-# Mammouth AI Official Brand Design System & Unified Color Palette
-# Derived from official Mammouth AI branding kit (https://info.mammouth.ai/docs/branding-kit/)
-THEME_BG = ("#F2EBE1", "#242428")                 # Light: M-Base Ivory (#F2EBE1) | Dark: Warm Charcoal (#242428)
-THEME_HEADER_BG = ("#EDE3D4", "#1E1E22")          # Header & Navigation Rail
-THEME_CARD_BG = ("#FCFAF7", "#2F2F33")            # Cards and panels: Pure Ivory / Card Charcoal
-THEME_CARD_BORDER = ("#DDC7AB", "#423E3A")        # Warm sandstone / subtle warm bronze borders
-THEME_CARD_BORDER_HOVER = ("#C8A37C", "#5E5650")  # Border hover state
-THEME_SUB_BG = ("#F8F4EE", "#27272B")             # Sub-surfaces / elevated frames
-THEME_INPUT_BG = ("#FFFFFF", "#1E1E22")           # Text entries & inputs
-THEME_INPUT_BORDER = ("#DDC7AB", "#423E3A")       # Input borders
-THEME_BTN_SEC_BG = ("#EDE3D4", "#38363A")         # Secondary button background
-THEME_BTN_SEC_HOVER = ("#DDC7AB", "#464349")      # Secondary button hover
-THEME_BTN_SEC_BORDER = ("#DDC7AB", "#4E4944")     # Secondary button border
-THEME_ACCENT = ("#9F6C45", "#B88557")             # Mammouth Caramel / Tusk Bronze Accent (#B88557)
-THEME_ACCENT_HOVER = ("#754533", "#C8A37C")       # Mammouth Accent Hover (#C8A37C)
-THEME_SUCCESS = ("#2E7D32", "#10B981")            # Success emerald
-THEME_SUCCESS_HOVER = ("#1B5E20", "#059669")      # Success hover
-THEME_TEXT_PRIMARY = ("#311A17", "#FCFAF7")       # Light: Deep Espresso (#311A17) | Dark: Warm Ivory (#FCFAF7)
-THEME_TEXT_MUTED = ("#754533", "#A89F97")         # Muted warm stone text
-THEME_CONSOLE_BG = "#19191C"                      # Rich dark warm charcoal console
+# Defrostr OLED Cryo-Ember Design System & Unified Color Palette
+THEME_BG = ("#F2F5FA", "#000000")                 # Light: Cryo Mist | Dark: True OLED Black (#000000)
+THEME_HEADER_BG = ("#E9EFF7", "#05070B")          # Header & Navigation Rail
+THEME_CARD_BG = ("#FFFFFF", "#0A0D14")            # Cards and panels
+THEME_CARD_BORDER = ("#CBD5E1", "#1B2434")        # Subtle cryo-slate borders
+THEME_CARD_BORDER_HOVER = ("#94A3B8", "#2B3A55")  # Border hover state
+THEME_SUB_BG = ("#F8FAFD", "#0F141E")             # Sub-surfaces / elevated frames
+THEME_INPUT_BG = ("#FFFFFF", "#030508")           # Text entries & inputs
+THEME_INPUT_BORDER = ("#CBD5E1", "#1E293B")       # Input borders
+THEME_BTN_SEC_BG = ("#F1F5F9", "#0D121B")         # Secondary button background
+THEME_BTN_SEC_HOVER = ("#E2E8F0", "#162032")      # Secondary button hover
+THEME_BTN_SEC_BORDER = ("#CBD5E1", "#24324A")     # Secondary button border
+THEME_ACCENT = ("#0284C7", "#0EA5E9")             # Cryo Cyan Accent
+THEME_ACCENT_HOVER = ("#0369A1", "#38BDF8")       # Cryo Cyan Hover
+THEME_SUCCESS = ("#059669", "#10B981")            # Success emerald
+THEME_SUCCESS_HOVER = ("#047857", "#059669")      # Success hover
+THEME_TEXT_PRIMARY = ("#0F172A", "#F8FAFC")       # High-contrast primary text
+THEME_TEXT_MUTED = ("#475569", "#94A3B8")         # Muted slate text
+THEME_CONSOLE_BG = "#020305"                      # True OLED console background
 
 HOSTS_FILE = BASE_DIR / "hosts.json"
-APP_VERSION = "v0.9.3"
+APP_VERSION = "v0.9.7"
 
 
 
@@ -297,11 +307,11 @@ def find_cloudflared_binary(custom_path: str = "") -> str | None:
         shutil.which("cloudflared"),
         shutil.which("cloudflared.exe"),
     ]
-    # Check parent directory for sibling release or extracted folders (e.g. MammouthDefroster9000-*)
+    # Check parent directory for sibling release or extracted folders (e.g. Defrostr-*, MammouthDefroster9000-*)
     try:
         if BASE_DIR.parent.exists():
             for sibling in BASE_DIR.parent.glob("*"):
-                if sibling.is_dir() and "Mammouth" in sibling.name:
+                if sibling.is_dir() and ("Defrostr" in sibling.name or "Mammouth" in sibling.name):
                     cand = sibling / ("cloudflared.exe" if os.name == "nt" else "cloudflared")
                     if cand.exists():
                         candidates.append(str(cand))
@@ -486,6 +496,120 @@ def make_scroll_body(win, **pack_kwargs):
     return body
 
 
+class HScrollStrip(ctk.CTkFrame):
+    """A single-row strip that scrolls horizontally only when its content does not fit.
+
+    Put the widgets into ``strip.inner`` (pack ``side="left"`` / ``side="right"`` as usual). While the
+    window is wide enough the inner frame is stretched to the strip width, so right-packed controls
+    stay flush right exactly like in a plain frame. When the content is wider than the strip, a thin
+    horizontal scrollbar appears below it and Shift+wheel / wheel scrolls the row, so no control is
+    ever unreachable on small windows or at high DPI scaling.
+    """
+
+    def __init__(self, master, **kwargs):
+        self._relayout_pending = False
+        self._scrollbar_on = False
+        self._bound_children: set[str] = set()
+        super().__init__(master, **kwargs)
+        self.grid_columnconfigure(0, weight=1)
+        self.canvas = tk.Canvas(self, highlightthickness=0, bd=0, height=1)
+        self.canvas.grid(row=0, column=0, sticky="ew")
+        self.scrollbar = ctk.CTkScrollbar(self, orientation="horizontal", height=12, command=self.canvas.xview)
+        self.canvas.configure(xscrollcommand=self.scrollbar.set)
+        # The canvas colour must be right BEFORE the inner frame is created: a transparent CTk child takes
+        # its background from its master at creation time (a fresh canvas is system grey).
+        self._sync_canvas_bg()
+        # The inner frame carries the strip colour as a (light, dark) pair. A transparent frame inside a plain
+        # tk canvas would hand its children a resolved colour string that stays stuck on the old appearance
+        # mode, so the title / button blocks would keep a dark box in light mode.
+        inner_bg = self._fg_color if self._fg_color != "transparent" else self._detect_color_of_master()
+        self.inner = ctk.CTkFrame(self.canvas, fg_color=inner_bg, bg_color=inner_bg,
+                                  corner_radius=0, border_width=0, width=1, height=1)
+        self._window = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.canvas.bind("<Configure>", self._schedule_relayout)
+        self.inner.bind("<Configure>", self._schedule_relayout)
+        self._sync_canvas_bg()
+        self._schedule_relayout()
+
+    def _sync_canvas_bg(self):
+        try:
+            fg = self._fg_color
+            if fg == "transparent":
+                fg = self._detect_color_of_master()
+            self.canvas.configure(bg=self._apply_appearance_mode(fg))
+        except Exception:
+            pass
+
+    def _draw(self, no_color_updates=False):
+        super()._draw(no_color_updates)
+        if hasattr(self, "canvas"):
+            self._sync_canvas_bg()  # follows the appearance mode / fg_color changes
+
+    def scrollbar_visible(self) -> bool:
+        return self._scrollbar_on
+
+    def _schedule_relayout(self, _event=None):
+        if self._relayout_pending:
+            return
+        self._relayout_pending = True
+        try:
+            self.after_idle(self._relayout)
+        except Exception:
+            self._relayout_pending = False
+
+    def _bind_inner_children(self):
+        # Children packed at their natural size resize when their content changes; the inner frame itself
+        # keeps the width we set, so listen to the children to notice a growing/shrinking row.
+        for child in self.inner.winfo_children():
+            key = str(child)
+            if key not in self._bound_children:
+                self._bound_children.add(key)
+                child.bind("<Configure>", self._schedule_relayout, add="+")
+
+    def _relayout(self):
+        self._relayout_pending = False
+        try:
+            if not self.winfo_exists():
+                return
+            self._bind_inner_children()
+            need_w = self.inner.winfo_reqwidth()
+            need_h = max(1, self.inner.winfo_reqheight())
+            avail = self.canvas.winfo_width()
+            overflow = avail > 1 and need_w > avail + 1
+            width = max(need_w, avail)
+            self.canvas.itemconfigure(self._window, width=width, height=need_h)
+            self.canvas.configure(scrollregion=(0, 0, width, need_h), height=need_h)
+            if overflow and not self._scrollbar_on:
+                self.scrollbar.grid(row=1, column=0, sticky="ew", padx=2, pady=(0, 2))
+                self._scrollbar_on = True
+            elif not overflow and self._scrollbar_on:
+                self.scrollbar.grid_remove()
+                self._scrollbar_on = False
+                self.canvas.xview_moveto(0)
+        except tk.TclError:
+            pass  # widget destroyed while the idle callback was pending
+
+    def scroll_by(self, units: int):
+        """Scroll the row by ``units`` steps; a no-op while everything fits."""
+        if self._scrollbar_on and units:
+            self.canvas.xview_scroll(int(units), "units")
+
+    def _on_wheel(self, event):
+        delta = getattr(event, "delta", 0)
+        if delta:
+            self.scroll_by(-1 if delta > 0 else 1)
+        return "break" if self._scrollbar_on else None
+
+    def bind_wheel(self):
+        """Make the mouse wheel scroll the row from anywhere on it. Call after the content is built."""
+        def _walk(widget):
+            widget.bind("<MouseWheel>", self._on_wheel, add="+")
+            widget.bind("<Shift-MouseWheel>", self._on_wheel, add="+")
+            for child in widget.winfo_children():
+                _walk(child)
+        _walk(self)
+
+
 # Fixed chat tab targets for tab control: target -> (provider key, browser attribute, label, tab key)
 _TAB_TARGET_SPECS: dict[str, tuple[str, str, str, str]] = {
     "chatgpt_web": ("chatgpt", "chatgpt_browser", "ChatGPT", "🤖 ChatGPT Web"),
@@ -509,12 +633,20 @@ class CockpitTabHost:
         self.app = app
 
     def _ui(self, fn, timeout: float | None = None):
+        """Run fn on the Tk thread. If the UI thread does not pick it up in time, the queued callback is cancelled so it
+        can never run late (a timed-out call must have had no side effect)."""
         if threading.current_thread() is threading.main_thread():
             return fn()
         box: dict[str, Any] = {}
         done = threading.Event()
+        gate = threading.Lock()
+        state = {"started": False, "cancelled": False}
 
         def _run():
+            with gate:
+                if state["cancelled"]:
+                    return
+                state["started"] = True
             try:
                 box["value"] = fn()
             except Exception as ex:
@@ -524,7 +656,13 @@ class CockpitTabHost:
 
         self.app.after(0, _run)
         if not done.wait(self.UI_TIMEOUT_S if timeout is None else timeout):
-            raise TimeoutError("UI thread did not respond")
+            with gate:
+                if not state["started"]:
+                    state["cancelled"] = True
+                    raise TimeoutError("UI thread did not respond")
+            # It already started: wait for the real outcome instead of guessing.
+            if not done.wait(self.UI_TIMEOUT_S):
+                raise TimeoutError("UI thread did not finish")
         if "error" in box:
             raise box["error"]
         return box.get("value")
@@ -542,7 +680,7 @@ class CockpitTabHost:
         if base != "agent_web" or not agent_id or not self.app._is_provider_tab_enabled("agent_hub"):
             return None
         agent = get_agent(self._hub_cfg(), agent_id)
-        if agent is None or not agent.get("enabled", True):
+        if agent is None or agent["type"] != "agent" or not agent["enabled"]:
             return None
         return self.app._get_agent_hub_browser(agent_id, create=create)
 
@@ -588,7 +726,7 @@ class CockpitTabHost:
                 return None, "No Agent Hub agent is configured."
             return f"agent_web:{current['id']}", ""
         agent = get_agent(self._hub_cfg(), agent_id)
-        if agent is None:
+        if agent is None or agent["type"] != "agent":
             return None, f"Agent Hub agent '{agent_id}' is not configured."
         if not agent.get("enabled", True):
             return None, f"Agent Hub agent '{agent_id}' is disabled."
@@ -623,19 +761,37 @@ class CockpitTabHost:
         except Exception as ex:
             return False, f"Could not open the tab ({type(ex).__name__})."
 
-    def bridge_command(self, target: str, command: dict[str, Any]) -> bool:
+    def nav_generation(self, target: str) -> int | None:
         def _run():
             frame = self._frame(target)
-            return bool(frame is not None and frame.tab_bridge_command(command))
+            return frame.nav_generation() if frame is not None and hasattr(frame, "nav_generation") else None
+        try:
+            return self._ui(_run)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _expired(deadline: float | None) -> bool:
+        return deadline is not None and time.monotonic() > deadline
+
+    def bridge_command(self, target: str, command: dict[str, Any], gen: int | None = None, deadline: float | None = None) -> bool:
+        def _run():
+            # Checked on the UI thread right before the side effect: late callbacks do nothing.
+            if self._expired(deadline):
+                return False
+            frame = self._frame(target)
+            return bool(frame is not None and frame.tab_bridge_command(command, gen))
         try:
             return bool(self._ui(_run))
         except Exception:
             return False
 
-    def insert_text(self, target: str, text: str, timeout: float) -> bool:
+    def insert_text(self, target: str, text: str, timeout: float, gen: int | None = None, deadline: float | None = None) -> bool:
         def _run():
+            if self._expired(deadline):
+                return None
             frame = self._frame(target)
-            return frame.cdp_insert_text(text) if frame is not None else None
+            return frame.cdp_insert_text(text, gen) if frame is not None else None
         try:
             task = self._ui(_run)
         except Exception:
@@ -644,6 +800,8 @@ class CockpitTabHost:
             return False
         try:
             # The DevTools call completes on the UI thread's message loop; wait for it here (worker thread).
+            # A timeout cannot cancel it; a late insert only fills the composer and the full-prompt check before
+            # submit (or the non-empty-composer refusal of the next prepare) keeps that from becoming a send.
             if not task.Wait(int(max(0.5, float(timeout)) * 1000)):
                 return False
             return not bool(getattr(task, "IsFaulted", False))
@@ -943,74 +1101,205 @@ class MemoryDialog(ctk.CTkToplevel):
         self.destroy()
 
 
+class _SeamlessTabview(ctk.CTkTabview):
+    """CTkTabview without top segmented-button row spacing so embedded chat toolbars sit flush at y=0."""
+
+    _outer_spacing: int = 0
+    _outer_button_overhang: int = 0
+
+    def _configure_grid(self):
+        self.grid_rowconfigure(0, weight=0, minsize=0)
+        self.grid_rowconfigure(1, weight=0, minsize=0)
+        self.grid_rowconfigure(2, weight=0, minsize=0)
+        self.grid_rowconfigure(3, weight=1)
+        self.grid_columnconfigure(0, weight=1)
+
+    def _set_grid_segmented_button(self):
+        try:
+            self._segmented_button.grid_remove()
+        except Exception:
+            pass
+
+    def _set_grid_current_tab(self):
+        self._tab_dict[self._current_name].grid(row=3, column=0, sticky="nsew", padx=0, pady=0)
+
+
 class SplashScreen(ctk.CTkToplevel):
-    """Modern dark-themed loading screen with progress feedback displayed during application startup."""
+    """OLED Cryo-Ember startup splash popup displayed during application initialization."""
     def __init__(self, parent):
         super().__init__(parent)
         self.title("Defrostr Loading...")
         self.overrideredirect(True)
         self.attributes("-topmost", True)
-        
-        width, height = 500, 280
+
+        width, height = 540, 326
+        scale = _window_scaling(self)
         screen_w = self.winfo_screenwidth()
         screen_h = self.winfo_screenheight()
-        x = max(0, (screen_w - width) // 2)
-        y = max(0, (screen_h - height) // 2)
+        x = max(0, (screen_w - int(width * scale)) // 2)
+        y = max(0, (screen_h - int(height * scale)) // 2)
         self.geometry(f"{width}x{height}+{x}+{y}")
-        self.configure(fg_color="#0A0D14")
+        self.configure(fg_color="#000000")
 
         container = ctk.CTkFrame(
             self,
-            fg_color="#151B28",
-            corner_radius=14,
+            fg_color="#05070B",
+            corner_radius=18,
             border_width=1,
-            border_color="#283347"
+            border_color="#1D3354"
         )
         container.pack(fill="both", expand=True, padx=2, pady=2)
 
-        lbl_icon = ctk.CTkLabel(container, text="🦣❄️🔥", font=ctk.CTkFont(size=38))
-        lbl_icon.pack(pady=(28, 6))
+        # Top Cryo-Ember gradient accent strip
+        accent_bar = tk.Canvas(container, height=4, highlightthickness=0, bd=0, bg="#05070B")
+        accent_bar.pack(fill="x", padx=18, pady=(10, 0))
+        self._paint_gradient_bar(accent_bar)
 
-        lbl_title = ctk.CTkLabel(
-            container,
+        # Top badge strip: Architecture tag + Version pill
+        pill_row = ctk.CTkFrame(container, fg_color="transparent")
+        pill_row.pack(fill="x", padx=22, pady=(12, 6))
+
+        chip_arch = ctk.CTkFrame(
+            pill_row,
+            fg_color="#08172B",
+            corner_radius=999,
+            border_width=1,
+            border_color="#1D4ED8"
+        )
+        chip_arch.pack(side="left")
+        ctk.CTkLabel(
+            chip_arch,
+            text="●  CRYO-EMBER BRIDGE",
+            font=ctk.CTkFont(size=10, weight="bold"),
+            text_color="#38BDF8"
+        ).pack(padx=10, pady=2)
+
+        chip_ver = ctk.CTkFrame(
+            pill_row,
+            fg_color="#1C1006",
+            corner_radius=999,
+            border_width=1,
+            border_color="#9A3412"
+        )
+        chip_ver.pack(side="right")
+        ctk.CTkLabel(
+            chip_ver,
+            text=APP_VERSION,
+            font=ctk.CTkFont(size=10, weight="bold"),
+            text_color="#FB923C"
+        ).pack(padx=10, pady=2)
+
+        # Hero section: Glowing icon badge + wordmark + tagline
+        hero = ctk.CTkFrame(container, fg_color="transparent")
+        hero.pack(fill="x", padx=24, pady=(8, 12))
+
+        icon_box = ctk.CTkFrame(
+            hero,
+            width=84,
+            height=84,
+            corner_radius=18,
+            fg_color="#0A0D14",
+            border_width=1,
+            border_color="#2563EB"
+        )
+        icon_box.pack(side="left", padx=(0, 16))
+        icon_box.pack_propagate(False)
+
+        icon_shown = False
+        try:
+            for cand in (
+                BASE_DIR / "assets" / "icon.png",
+                BASE_DIR / "_internal" / "assets" / "icon.png",
+                Path(getattr(sys, "_MEIPASS", BASE_DIR)) / "assets" / "icon.png",
+                Path(__file__).parent / "assets" / "icon.png",
+            ):
+                if cand.exists():
+                    pil_logo = PILImage.open(str(cand))
+                    self._splash_logo = ctk.CTkImage(light_image=pil_logo, dark_image=pil_logo, size=(72, 72))
+                    lbl_icon = ctk.CTkLabel(icon_box, text="", image=self._splash_logo)
+                    lbl_icon.place(relx=0.5, rely=0.5, anchor="center")
+                    icon_shown = True
+                    break
+        except Exception:
+            icon_shown = False
+
+        if not icon_shown:
+            lbl_icon = ctk.CTkLabel(icon_box, text="D", font=ctk.CTkFont(size=32, weight="bold"), text_color="#38BDF8")
+            lbl_icon.place(relx=0.5, rely=0.5, anchor="center")
+
+        title_col = ctk.CTkFrame(hero, fg_color="transparent")
+        title_col.pack(side="left", fill="both", expand=True, pady=6)
+
+        ctk.CTkLabel(
+            title_col,
             text="DEFROSTR",
-            font=ctk.CTkFont(size=18, weight="bold"),
-            text_color="#FFFFFF"
-        )
-        lbl_title.pack(pady=(0, 2))
+            font=ctk.CTkFont(size=26, weight="bold"),
+            text_color="#F8FAFC",
+            anchor="w"
+        ).pack(anchor="w")
 
-        lbl_sub = ctk.CTkLabel(
+        ctk.CTkLabel(
+            title_col,
+            text="Every AI. One Local Bridge. Zero Lock-In.",
+            font=ctk.CTkFont(size=12),
+            text_color="#94A3B8",
+            anchor="w"
+        ).pack(anchor="w", pady=(2, 6))
+
+        ctk.CTkLabel(
+            title_col,
+            text="ChatGPT  •  Claude  •  Gemini  •  Qwen  •  Agent Hub",
+            font=ctk.CTkFont(size=10, weight="bold"),
+            text_color="#7DD3FC",
+            anchor="w"
+        ).pack(anchor="w")
+
+        # Progress Card
+        prog_card = ctk.CTkFrame(
             container,
-            text=f"Every AI. One Local Bridge. Zero Lock-In. • {APP_VERSION}",
-            font=ctk.CTkFont(size=11),
-            text_color="#A0A0A5"
+            fg_color="#0A0D14",
+            corner_radius=12,
+            border_width=1,
+            border_color="#162032"
         )
-        lbl_sub.pack(pady=(0, 16))
+        prog_card.pack(fill="x", padx=22, pady=(4, 12))
+
+        status_row = ctk.CTkFrame(prog_card, fg_color="transparent")
+        status_row.pack(fill="x", padx=14, pady=(10, 6))
 
         self.lbl_status = ctk.CTkLabel(
-            container,
+            status_row,
             text="Initializing FastMCP engine and security shield...",
-            font=ctk.CTkFont(size=11),
-            text_color="#10B981"
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color="#38BDF8",
+            anchor="w"
         )
-        self.lbl_status.pack(pady=(0, 6))
+        self.lbl_status.pack(side="left", fill="x", expand=True)
+
+        self.lbl_pct = ctk.CTkLabel(
+            status_row,
+            text="10%",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color="#FB923C",
+            anchor="e"
+        )
+        self.lbl_pct.pack(side="right", padx=(8, 0))
 
         self.progress = ctk.CTkProgressBar(
-            container,
-            width=380,
-            height=6,
-            corner_radius=3,
-            progress_color="#10B981",
-            fg_color="#1E293B"
+            prog_card,
+            height=7,
+            corner_radius=4,
+            progress_color="#38BDF8",
+            fg_color="#0F172A"
         )
-        self.progress.pack(pady=(0, 16))
+        self.progress.pack(fill="x", padx=14, pady=(0, 12))
         self.progress.set(0.1)
 
         lbl_footer = ctk.CTkLabel(
             container,
-            text="Engineered for Mammouth.ai • Fail-Closed Architecture",
+            text="OAuth 2.1 + PKCE S256  •  DPAPI Encrypted Vault  •  Isolated WebView2 Profiles",
             font=ctk.CTkFont(size=10),
-            text_color="#6E7079"
+            text_color="#64748B"
         )
         lbl_footer.pack(side="bottom", pady=(0, 12))
 
@@ -1019,9 +1308,35 @@ class SplashScreen(ctk.CTkToplevel):
         except Exception:
             pass
 
+    @staticmethod
+    def _paint_gradient_bar(canvas: tk.Canvas):
+        stops = ((56, 189, 248), (129, 140, 248), (249, 115, 22))
+        segments = 48
+        w = 500
+        seg_w = w / segments
+        for i in range(segments):
+            t = i / max(1, segments - 1)
+            if t < 0.5:
+                u = t * 2.0
+                c0, c1 = stops[0], stops[1]
+            else:
+                u = (t - 0.5) * 2.0
+                c0, c1 = stops[1], stops[2]
+            r = int(c0[0] + (c1[0] - c0[0]) * u)
+            g = int(c0[1] + (c1[1] - c0[1]) * u)
+            b = int(c0[2] + (c1[2] - c0[2]) * u)
+            color = f"#{r:02x}{g:02x}{b:02x}"
+            canvas.create_rectangle(i * seg_w, 0, (i + 1) * seg_w + 1, 4, fill=color, outline="")
+
     def set_progress(self, val: float, message: str):
         try:
-            self.progress.set(val)
+            clamped = max(0.0, min(1.0, float(val)))
+            self.progress.set(clamped)
+            if clamped >= 0.99:
+                self.progress.configure(progress_color="#10B981")
+                self.lbl_pct.configure(text="100%", text_color="#10B981")
+            else:
+                self.lbl_pct.configure(text=f"{int(round(clamped * 100))}%")
             self.lbl_status.configure(text=message)
             self.update()
         except Exception:
@@ -1049,6 +1364,14 @@ class SplashScreen(ctk.CTkToplevel):
             self.destroy()
         except Exception:
             pass
+
+    def _windows_set_titlebar_color(self, color_mode: str):
+        # Borderless overrideredirect splash has no OS titlebar; avoid CTk's withdraw/update titlebar hook.
+        return
+
+    def _set_appearance_mode(self, mode_string):
+        # SplashScreen uses a fixed true-OLED dark palette and shouldn't re-enter update() during mode shifts.
+        return
 
     def after(self, ms, func=None, *args):
         """Track only SplashScreen-owned after IDs so destroy() never cancels main-window timers."""
@@ -1335,7 +1658,7 @@ class CTkMammouthQuotaCard(ctk.CTkFrame):
             self.canvas_bar.create_rectangle(0, 0, filled_w, h, fill=color, outline="")
 
 
-class MammouthControlCenter(ctk.CTk):
+class DefrostrControlCenter(ctk.CTk):
     def __init__(self):
         self._scheduled_after_ids: set[str] = set()
         super().__init__()
@@ -1485,6 +1808,7 @@ class MammouthControlCenter(ctk.CTk):
                     self.deiconify()
                     self.lift()
                     self.focus_force()
+                    self._init_modern_shell()
                     if "--autostart" in sys.argv or self.config_data.get("server", {}).get("auto_start_server", True):
                         self.after(200, self._start_server)
                     if self.config_data.get("server", {}).get("auto_check_updates", True):
@@ -1497,6 +1821,7 @@ class MammouthControlCenter(ctk.CTk):
                 self.after(350, finish_loading)
             else:
                 self.deiconify()
+                self._init_modern_shell()
                 if "--autostart" in sys.argv or self.config_data.get("server", {}).get("auto_start_server", True):
                     self.after(200, self._start_server)
                 if self.config_data.get("server", {}).get("auto_check_updates", True):
@@ -1563,8 +1888,10 @@ class MammouthControlCenter(ctk.CTk):
 
     def _build_ui(self):
         # 1. Top Hero Header Banner (Mammouth Deep Slate #0F172A)
-        header = ctk.CTkFrame(self, height=66, corner_radius=0, fg_color=THEME_HEADER_BG, border_width=1, border_color=THEME_CARD_BORDER)
-        header.pack(fill="x", side="top")
+        # The header scrolls horizontally when the window is too narrow for the title and all quick buttons.
+        self.header_strip = HScrollStrip(self, corner_radius=0, fg_color=THEME_HEADER_BG, border_width=1, border_color=THEME_CARD_BORDER)
+        self.header_strip.pack(fill="x", side="top")
+        header = self.header_strip.inner
 
         # App Logo & Title + Collapsible Sidebar Toggle Button
         title_box = ctk.CTkFrame(header, fg_color="transparent")
@@ -1586,7 +1913,7 @@ class MammouthControlCenter(ctk.CTk):
         )
         self.btn_toggle_sidebar.pack(side="left", padx=(0, 8))
         
-        lbl_icon = ctk.CTkLabel(title_box, text="🦣", font=ctk.CTkFont(size=26))
+        lbl_icon = ctk.CTkLabel(title_box, text="❄️", font=ctk.CTkFont(size=24))
         lbl_icon.pack(side="left", padx=(0, 10))
 
         title_text_box = ctk.CTkFrame(title_box, fg_color="transparent")
@@ -1614,6 +1941,7 @@ class MammouthControlCenter(ctk.CTk):
         # Top Right Controls: Zen Mode, Screenshot, Theme, Status & Power Toggle
         right_box = ctk.CTkFrame(header, fg_color="transparent")
         right_box.pack(side="right", padx=16, pady=10)
+        self._build_cockpit_menus(right_box)
 
         # Update Available Badge Button (Initially hidden)
         self.btn_update_badge = ctk.CTkButton(
@@ -1791,21 +2119,30 @@ class MammouthControlCenter(ctk.CTk):
             command=self.toggle_server
         )
         self.btn_toggle_server.pack(side="left")
+        self.header_strip.bind_wheel()
 
         # 2. Main Body Container (Left Nav Rail + Right Canvas)
-        body_container = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0)
+        body_container = tk.Frame(self, bg="#000000", borderwidth=0, highlightthickness=0)
         body_container.pack(fill="both", expand=True)
+        self.body_container = body_container
+        self._cockpit_log_ring = deque(maxlen=400)
+        self._modern_active_tab = "overview"
+        self._modern_rail_collapsed = False
+        self._modern_last_size = (0, 0)
+        self._cockpit_bridge = CockpitBridge(self)
+        self.modern_shell = ModernCockpitFrame(self, bridge=self._cockpit_bridge, log_cb=self._log)
 
         self._build_sidebar(body_container)
 
         self.content_area = ctk.CTkFrame(body_container, fg_color=THEME_BG, corner_radius=0)
         self.content_area.pack(side="left", fill="both", expand=True)
 
-        # 3. Main Tabview (Hides segmented button in favor of Left Navigation Rail)
-        self.tabview = ctk.CTkTabview(
+        # 3. Main Tabview (Hides segmented button & top padding seamlessly in favor of Left Navigation Rail)
+        self.tabview = _SeamlessTabview(
             self.content_area,
             corner_radius=0,
-            fg_color="transparent",
+            border_width=0,
+            fg_color=THEME_BG,
             segmented_button_selected_color=THEME_ACCENT,
             segmented_button_selected_hover_color=THEME_ACCENT_HOVER,
             segmented_button_unselected_color=THEME_CARD_BG,
@@ -1824,7 +2161,8 @@ class MammouthControlCenter(ctk.CTk):
         self.tab_tasks = self.tabview.add("⏱️ Tasks & Automation")
         self.tab_hosts = self.tabview.add("🔑 SSH Fleet & PuTTY Manager")
         self.tab_security = self.tabview.add("🛡️ Security")
-        self.tab_settings = self.tabview.add("⚙️ Settings")
+        self._settings_tab_key = "⚙️ Settings"
+        self.tab_settings = self.tabview.add(self._settings_tab_key)
         # The Agent Hub is the first web tab, before every provider tab
         self.tab_agent_hub = self.tabview.add(AGENT_HUB_TAB_KEY)
         self.tab_chatgpt = self.tabview.add("🤖 ChatGPT Web")
@@ -1839,6 +2177,7 @@ class MammouthControlCenter(ctk.CTk):
             except Exception:
                 pass
 
+        self._setup_builtin_web_app_tabs()
         self._setup_dashboard_tab()
         self._setup_mammouth_code_tab()
         self._setup_skills_tab()
@@ -1882,6 +2221,7 @@ class MammouthControlCenter(ctk.CTk):
         self._nav_buttons = {}
         nav_items = [
             ("📊 Dashboard & Live Console", "⚡ Dashboard & Status"),
+            (AGENT_HUB_TAB_KEY, "Agent Hub - My Chat Apps"),
             ("💻 Mammouth Code CLI", "💻 Mammouth Code"),
             ("⚡ Modular Capabilities (15 Modules)", "🛠️ Tools (15)"),
             ("🧠 Memory Vault", "🧠 Memory Vault"),
@@ -1890,12 +2230,14 @@ class MammouthControlCenter(ctk.CTk):
             ("🔑 SSH Fleet & PuTTY Manager", "🔑 SSH & PuTTY Fleet"),
             ("🛡️ Security", "🛡️ Security"),
             ("⚙️ Settings", "⚙️ Settings"),
-            (AGENT_HUB_TAB_KEY, "🧭 Agent Hub"),
             ("🤖 ChatGPT Web", "🤖 ChatGPT WebApp"),
             ("🟠 Claude Web", "🟠 Claude WebApp"),
             ("✨ Gemini Web", "✨ Gemini WebApp"),
             ("💬 Mammouth AI Web", "💬 Mammouth WebApp"),
         ]
+
+        nav_items.extend((label, label) for label in self._BUILTIN_WEB_APPS)
+        self._cockpit_nav_items = dict(nav_items)
 
         # Scrollable nav list: stays usable on small windows and at high DPI scaling.
         # Packed after the bottom box (below) so the bottom box always keeps its space.
@@ -1921,6 +2263,8 @@ class MammouthControlCenter(ctk.CTk):
             )
             btn.pack(fill="x", padx=10, pady=2)
             self._nav_buttons[tab_key] = btn
+        self._setup_agent_hub_sidebar(self.sidebar_nav)
+        self._apply_section_shortcuts()
 
         # Bottom Mini Telemetry Card & Tool Profile
         bottom_box = ctk.CTkFrame(self.sidebar, fg_color="transparent")
@@ -2061,7 +2405,383 @@ class MammouthControlCenter(ctk.CTk):
             if hasattr(self, "btn_toggle_sidebar"):
                 self.btn_toggle_sidebar.configure(text="◀")
 
+    # Keep labels stable: existing hidden_shortcuts entries use these names.
+    _BUILTIN_WEB_APPS = {
+        "Qwen Chat": ("qwen", "https://chat.qwen.ai/"),
+        "Mistral Vibe Code Web": ("mistral", "https://chat.mistral.ai/work"),
+        "Grok": ("grok", "https://grok.com/"),
+        "HuggingChat": ("huggingchat", "https://huggingface.co/chat/"),
+    }
+
+    def _setup_builtin_web_app_tabs(self):
+        self._builtin_web_app_tabs = {}
+        for label in self._BUILTIN_WEB_APPS:
+            tab = self.tabview.add(label)
+            tab.configure(fg_color=THEME_BG)
+            self._builtin_web_app_tabs[label] = tab
+        self._builtin_web_app_frames = {}
+
+    def _update_builtin_web_apps(self, current_tab: str):
+        tabs = self.__dict__.get("_builtin_web_app_tabs")
+        if tabs is None:
+            return
+        frames = self._builtin_web_app_frames
+        for label, frame in frames.items():
+            if label != current_tab:
+                frame.set_tab_visible(False)
+        if current_tab not in tabs or current_tab in self._hidden_shortcuts():
+            return
+        if current_tab not in frames:
+            key, url = self._BUILTIN_WEB_APPS[current_tab]
+            frame = DefrostrBrowserFrame(
+                tabs[current_tab],
+                get_mcp_url_cb=self._calculate_active_endpoint_url,
+                start_url=url,
+                profile_dir=str(BASE_DIR / "data" / "web_app_profiles" / key),
+                screenshot_cb=self._take_and_copy_screenshot,
+                zen_toggle_cb=self.toggle_zen_mode,
+                brand_name=current_tab,
+                embedded_only=True,
+                log_cb=self._log,
+            )
+            frame.pack(fill="both", expand=True)
+            frames[current_tab] = frame
+        frame = frames[current_tab]
+        frame.ensure_initialized()
+        frame.set_tab_visible(True)
+    _ESSENTIAL_SECTIONS = frozenset({"📊 Dashboard & Live Console", "⚙️ Settings", "🛡️ Security"})
+
+    def _hidden_shortcuts(self):
+        ui = self.config_data.get("cockpit_navigation", {})
+        raw = ui.get("hidden_shortcuts", []) if isinstance(ui, dict) else []
+        return {key for key in raw if isinstance(key, str)} if isinstance(raw, list) else set()
+
+    def _build_cockpit_menus(self, parent):
+        for title, build in (("Chat apps", self._chat_apps_menu), ("Sections", self._sections_menu)):
+            btn = ctk.CTkButton(parent, text=f"{title} ▾", width=95, height=32)
+            btn.configure(command=lambda b=btn, f=build: self._show_cockpit_menu(b, f))
+            btn.pack(side="left", padx=(0, 5))
+
+    def _show_cockpit_menu(self, button, build):
+        old = getattr(self, "_cockpit_popup", None)
+        if old is not None:
+            old[0].destroy()
+        menu = tk.Menu(button, tearoff=False)
+        self._cockpit_popup = menu, build(menu)
+        try:
+            menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+        finally:
+            menu.grab_release()
+
+    def _chat_apps_menu(self, menu):
+        hidden = self._hidden_shortcuts()
+        for key, tab, label, *_ in self._provider_specs():
+            if key == "agent_hub" or self._is_provider_tab_enabled(key):
+                menu.add_command(label=label, command=lambda t=tab: self._switch_to_chat_tab(t))
+        menu.add_separator()
+        for label in self._BUILTIN_WEB_APPS:
+            if label not in hidden:
+                menu.add_command(label=label, command=lambda key=label: self._select_nav_tab(key))
+
+    def _section_shortcuts(self):
+        providers = {entry[1] for entry in self._provider_specs()}
+        return {key: label for key, label in self._cockpit_nav_items.items() if key not in providers}
+
+    def _sections_menu(self, menu):
+        hidden = self._hidden_shortcuts() - self._ESSENTIAL_SECTIONS
+        sections = self._section_shortcuts()
+        for key, label in sections.items():
+            if key not in hidden and key not in self._BUILTIN_WEB_APPS:
+                menu.add_command(label=label, command=lambda k=key: self._select_nav_tab(k))
+        menu.add_separator()
+        menu.add_command(label="Kanban handoff & cleanup", command=self._open_kanban)
+        menu.add_command(label="MCP tool selection", command=self._open_mcp_tool_selection)
+        menu.add_command(label="Defrostr quick start for AI", command=self._open_ai_quickstart)
+        visibility = tk.Menu(menu, tearoff=False)
+        menu.add_cascade(label="Show shortcuts", menu=visibility)
+        variables = []
+        for key, label in sections.items():
+            if key not in self._ESSENTIAL_SECTIONS:
+                var = tk.BooleanVar(menu, value=key not in hidden)
+                variables.append(var)
+                visibility.add_checkbutton(label=label, variable=var,
+                                           command=lambda k=key, v=var: self._set_shortcut_visible(k, v))
+        return variables
+
+    def _set_shortcut_visible(self, key, var):
+        hidden = self._hidden_shortcuts()
+        was_visible = key not in hidden
+        (hidden.discard if var.get() else hidden.add)(key)
+        cfg = load_config()
+        cfg.setdefault("cockpit_navigation", {})
+        cfg["cockpit_navigation"] = {**(cfg["cockpit_navigation"] if isinstance(cfg["cockpit_navigation"], dict) else {}),
+                                     "hidden_shortcuts": sorted(hidden)}
+        if save_config(cfg):
+            self.config_data["cockpit_navigation"] = cfg["cockpit_navigation"]
+            self._apply_section_shortcuts()
+        else:
+            var.set(was_visible)
+            messagebox.showerror("Sections", "Could not save visibility settings.", parent=self)
+
+    def _apply_section_shortcuts(self):
+        hidden = self._hidden_shortcuts() - self._ESSENTIAL_SECTIONS
+        sections = self._section_shortcuts()
+        before = None
+        for key, btn in reversed(tuple(self._nav_buttons.items())):
+            if key in sections:
+                if key in hidden:
+                    btn.pack_forget()
+                    continue
+                if btn.winfo_manager() != "pack":
+                    btn.pack(fill="x", padx=10, pady=2, **({"before": before} if before else {}))
+            if btn.winfo_manager() == "pack":
+                before = btn
+        tabview = self.__dict__.get("tabview")
+        if tabview is not None and tabview.get() in hidden and tabview.get() in self._BUILTIN_WEB_APPS:
+            self._select_nav_tab(AGENT_HUB_TAB_KEY)
+
+    def _open_mcp_tool_selection(self):
+        from server import broadcast_tool_list_changed, get_tool_picker_items, _selected_tools, _selection_allows_tool
+
+        cfg = load_config()
+        selected = _selected_tools(cfg)
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("MCP tool selection")
+        dialog.geometry("560x570")
+        dialog.transient(self)
+        ctk.CTkLabel(dialog, text="Checked tools are available only if their module and profile allow them.",
+                     wraplength=500).pack(padx=10, pady=10)
+        options = ctk.CTkScrollableFrame(dialog)
+        options.pack(fill="both", expand=True, padx=10)
+        states = {}
+        for name, module in get_tool_picker_items():
+            initial = name in selected if selected is not None else _selection_allows_tool(
+                name, {**cfg, "server": {**cfg["server"], "tool_allowlist": [name]}})
+            var = states[name] = tk.BooleanVar(dialog, value=initial)
+            ctk.CTkCheckBox(options, text=f"{name}  ·  {module}", variable=var).pack(anchor="w", padx=6, pady=3)
+
+        def apply(value):
+            fresh = load_config()
+            fresh["server"]["tool_allowlist"] = value
+            if not save_config(fresh):
+                messagebox.showerror("MCP tool selection", "Could not save the selection.", parent=dialog)
+                return
+            self.config_data.setdefault("server", {})["tool_allowlist"] = value
+            broadcast_tool_list_changed()
+            dialog.destroy()
+
+        buttons = ctk.CTkFrame(dialog, fg_color="transparent")
+        buttons.pack(pady=10)
+        ctk.CTkButton(buttons, text="Save selection", command=lambda: apply([n for n, v in states.items() if v.get()])).pack(side="left", padx=5)
+        ctk.CTkButton(buttons, text="Use profile defaults", command=lambda: apply(None)).pack(side="left", padx=5)
+
+    def _open_ai_quickstart(self):
+        path = Path(getattr(sys, "_MEIPASS", BASE_DIR)) / "assets" / "DEFROSTR_QUICKSTART.md"
+        try:
+            content = path.read_text(encoding="utf-8")
+        except OSError:
+            messagebox.showerror("Defrostr quick start", "The bundled quick-start file is missing.", parent=self)
+            return
+        self._review_cockpit_text("Defrostr quick start for AI", content)
+
+    def _review_cockpit_text(self, title, content):
+        dialog = ctk.CTkToplevel(self)
+        dialog.title(title)
+        dialog.geometry("640x420")
+        dialog.transient(self)
+        text = ctk.CTkTextbox(dialog, wrap="word")
+        text.pack(fill="both", expand=True, padx=12, pady=12)
+        text.insert("1.0", content)
+        ctk.CTkButton(dialog, text="Copy text", command=lambda: self._copy_to_clipboard(
+            text.get("1.0", "end-1c"), title)).pack(pady=(0, 12))
+
+    def _open_kanban(self):
+        import sqlite3
+        from modules.tasks_kanban import task_list, format_handoff, preview_completed_cleanup, delete_previewed_completed
+
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Kanban handoff & cleanup")
+        dialog.geometry("600x275")
+        dialog.transient(self)
+        selected = tk.StringVar(dialog, value="Select a card")
+        include = tk.BooleanVar(dialog, value=False)
+        cards = {}
+        picker = ctk.CTkOptionMenu(dialog, variable=selected, values=["Select a card"], width=540)
+        picker.pack(padx=16, pady=12)
+        ctk.CTkCheckBox(dialog, text="Include card description in draft", variable=include).pack(pady=5)
+
+        def refresh():
+            try:
+                rows = task_list(limit=100)
+            except sqlite3.Error as exc:
+                messagebox.showerror("Kanban", str(exc), parent=dialog)
+                return
+            cards.clear()
+            cards.update({f"#{r['id']} · {r['status']} · {r['title'][:60]}": r for r in rows})
+            picker.configure(values=list(cards) or ["No cards"])
+            selected.set(next(iter(cards), "No cards"))
+
+        def draft():
+            if card := cards.get(selected.get()):
+                self._review_cockpit_text("Review Kanban handoff", format_handoff(card, include_description=include.get()))
+
+        def cleanup():
+            days = simpledialog.askinteger("Kanban cleanup", "Find done cards last updated more than how many days ago?",
+                                           parent=dialog, initialvalue=30, minvalue=1, maxvalue=36500)
+            if days is None:
+                return
+            try:
+                preview = preview_completed_cleanup(days)
+                if not preview:
+                    messagebox.showinfo("Kanban cleanup", "No matching done cards.", parent=dialog)
+                    return
+                sample = "\n".join(f"#{r['id']} {r['title'][:80]}" for r in preview[:10])
+                if len(preview) > 10:
+                    sample += f"\n… and {len(preview) - 10} more"
+                if messagebox.askyesno("Confirm permanent deletion", f"Delete these {len(preview)} done cards?\n\n{sample}",
+                                       parent=dialog, default="no"):
+                    count = delete_previewed_completed(days, preview)
+                    refresh()
+                    messagebox.showinfo("Kanban cleanup", f"Deleted {count}; skipped {len(preview) - count} changed or missing.", parent=dialog)
+            except (ValueError, sqlite3.Error) as exc:
+                messagebox.showerror("Kanban cleanup", str(exc), parent=dialog)
+
+        for label, action in (("Draft handoff", draft), ("Refresh cards", refresh), ("Preview old done cards…", cleanup)):
+            ctk.CTkButton(dialog, text=label, command=action).pack(pady=4)
+        refresh()
+
+    def _init_modern_shell(self):
+        """Attach the Modern WebView2 Cockpit Shell when enabled on desktop, preserving classic fallback."""
+        try:
+            self.bind("<Control-k>", self._open_modern_command_palette)
+            self.bind("<Control-K>", self._open_modern_command_palette)
+            self.bind("<Configure>", self._on_modern_root_configure)
+        except Exception:
+            pass
+        shell = self.__dict__.get("modern_shell")
+        if shell is None:
+            return
+        if not bool(self.config_data.get("server", {}).get("modern_ui", True)):
+            return
+        if shell.ensure_initialized():
+            self._sync_modern_layout()
+            self.after(50, self._sync_modern_layout)
+            self.after(250, self._sync_modern_layout)
+
+    def _is_modern_web_tab(self, tab_key: str) -> bool:
+        if not tab_key:
+            return False
+        if tab_key.startswith("agent_hub:"):
+            return True
+        return tab_key in (
+            "🤖 ChatGPT Web",
+            "🟠 Claude Web",
+            "✨ Gemini Web",
+            "💬 Mammouth AI Web",
+            AGENT_HUB_TAB_KEY,
+            *self._BUILTIN_WEB_APPS,
+        )
+
+    def _sync_modern_layout(self):
+        """Position the WebView2 Cockpit Shell (full workspace vs left rail beside active AI WebView2)."""
+        shell = self.__dict__.get("modern_shell")
+        body = self.__dict__.get("body_container")
+        if shell is None or body is None:
+            return
+        modern_on = bool(self.config_data.get("server", {}).get("modern_ui", True))
+        if not (shell.is_embedded and modern_on):
+            shell.place_forget()
+            if "header_strip" in self.__dict__ and not self.header_strip.winfo_manager():
+                self.header_strip.pack(fill="x", side="top", before=body)
+            if body.winfo_manager() != "pack":
+                body.place_forget()
+                body.pack(fill="both", expand=True)
+            return
+
+        if "header_strip" in self.__dict__:
+            self.header_strip.pack_forget()
+        if "sidebar" in self.__dict__:
+            self.sidebar.pack_forget()
+
+        active = str(self.__dict__.get("_modern_active_tab") or "overview")
+        if self._is_modern_web_tab(active):
+            self.update_idletasks()
+            win_w = max(self.winfo_width(), 960)
+            zen = bool(self.__dict__.get("zen_mode_active", False))
+            collapsed = bool(self.__dict__.get("_modern_rail_collapsed", False))
+            scale = _window_scaling(self)
+            logical_rail = 0 if zen else (56 if collapsed else 248)
+            rail_w = 0 if logical_rail == 0 else min(max(44, int(round(logical_rail * scale))), max(44, win_w - 320))
+            if rail_w > 0:
+                shell.place_forget()
+                shell.place(x=0, y=0, width=rail_w, relheight=1.0)
+                shell.set_mode("rail", active, collapsed)
+                self.update_idletasks()
+                shell.sync_bounds()
+            else:
+                shell.place_forget()
+            body.pack_forget()
+            body.place_forget()
+            body.place(x=rail_w, y=0, width=max(320, win_w - rail_w), relheight=1.0)
+            body.lift()
+            self.update_idletasks()
+            br = self._get_active_chat_browser()
+            if br is not None and hasattr(br, "set_tab_visible"):
+                br.set_tab_visible(True)
+        else:
+            body.pack_forget()
+            body.place_forget()
+            shell.place_forget()
+            shell.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+            shell.lift()
+            shell.set_mode("full", active, bool(self.__dict__.get("_modern_rail_collapsed", False)))
+            self.update_idletasks()
+            shell.sync_bounds()
+
+    def _on_modern_root_configure(self, event):
+        if event.widget is not self:
+            return
+        shell = self.__dict__.get("modern_shell")
+        if shell is None or not shell.is_embedded:
+            return
+        size = (event.width, event.height)
+        if size == self.__dict__.get("_modern_last_size"):
+            return
+        self._modern_last_size = size
+        self._sync_modern_layout()
+
+    def _push_modern_state(self):
+        shell = self.__dict__.get("modern_shell")
+        bridge = self.__dict__.get("_cockpit_bridge")
+        if shell is not None and shell.is_embedded and bridge is not None:
+            try:
+                shell.push_state(bridge.build_state_snapshot())
+            except Exception:
+                pass
+
+    def _open_modern_command_palette(self, _event=None):
+        shell = self.__dict__.get("modern_shell")
+        if shell is None or not shell.is_embedded:
+            return
+        active = str(self.__dict__.get("_modern_active_tab") or "overview")
+        prev_web = active if self._is_modern_web_tab(active) else None
+        body = self.__dict__.get("body_container")
+        if body is not None:
+            body.pack_forget()
+            body.place_forget()
+        shell.place_forget()
+        shell.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+        shell.lift()
+        self.update_idletasks()
+        shell.sync_bounds()
+        shell.send_to_js({"type": "command_palette", "previousWebTab": prev_web})
+        return "break"
+
     def _select_nav_tab(self, tab_key: str):
+        if tab_key in self._BUILTIN_WEB_APPS and tab_key in self._hidden_shortcuts():
+            return
+        if self._is_modern_web_tab(tab_key):
+            self._modern_active_tab = tab_key
         if hasattr(self, "tabview") and hasattr(self.tabview, "set"):
             self.tabview.set(tab_key)
             if hasattr(self.tabview, "_segmented_button"):
@@ -2071,8 +2791,10 @@ class MammouthControlCenter(ctk.CTk):
                     pass
         self._update_nav_highlight(tab_key)
         self._on_tab_changed()
+        self._sync_modern_layout()
 
     def _update_nav_highlight(self, current_tab: str):
+        self._update_agent_hub_sidebar_highlight(current_tab)
         if not hasattr(self, "_nav_buttons"):
             return
         for tab_key, btn in self._nav_buttons.items():
@@ -2097,7 +2819,7 @@ class MammouthControlCenter(ctk.CTk):
         if not os.path.isabs(user_data_dir):
             user_data_dir = str(BASE_DIR / user_data_dir)
 
-        self.chatgpt_browser = MammouthBrowserFrame(
+        self.chatgpt_browser = DefrostrBrowserFrame(
             self.tab_chatgpt,
             get_mcp_url_cb=self._calculate_active_endpoint_url,
             start_url=start_url,
@@ -2117,7 +2839,7 @@ class MammouthControlCenter(ctk.CTk):
         if not os.path.isabs(user_data_dir):
             user_data_dir = str(BASE_DIR / user_data_dir)
 
-        self.claude_browser = MammouthBrowserFrame(
+        self.claude_browser = DefrostrBrowserFrame(
             self.tab_claude,
             get_mcp_url_cb=self._calculate_active_endpoint_url,
             start_url=start_url,
@@ -2138,7 +2860,7 @@ class MammouthControlCenter(ctk.CTk):
             user_data_dir = str(BASE_DIR / user_data_dir)
         language = gm_cfg.get("language", "en-US")
 
-        self.gemini_browser = MammouthBrowserFrame(
+        self.gemini_browser = DefrostrBrowserFrame(
             self.tab_gemini,
             get_mcp_url_cb=self._calculate_active_endpoint_url,
             start_url=start_url,
@@ -2159,7 +2881,7 @@ class MammouthControlCenter(ctk.CTk):
         if not os.path.isabs(user_data_dir):
             user_data_dir = str(BASE_DIR / user_data_dir)
 
-        self.mammouth_browser = MammouthBrowserFrame(
+        self.mammouth_browser = DefrostrBrowserFrame(
             self.tab_mammouth,
             get_mcp_url_cb=self._calculate_active_endpoint_url,
             start_url=start_url,
@@ -2177,22 +2899,74 @@ class MammouthControlCenter(ctk.CTk):
     # One tab, a dropdown of configured agents, and one lazily created WebView2 per agent
     # (each with its own isolated user_data_dir profile).
     # ---------------------------------------------------------
+    def _setup_agent_hub_sidebar(self, parent):
+        """Reserve a group directly below the pinned Agent Hub row."""
+        self._agent_hub_sidebar = ctk.CTkFrame(parent, fg_color="transparent")
+        self._agent_hub_sidebar.pack(fill="x", padx=(22, 10), after=self._nav_buttons[AGENT_HUB_TAB_KEY])
+        self._agent_hub_sidebar_buttons = {}
+
+    def _refresh_agent_hub_sidebar(self, hub: dict[str, Any]):
+        panel = self.__dict__.get("_agent_hub_sidebar")
+        if panel is None:
+            return
+        buttons = self._agent_hub_sidebar_buttons
+        agents = {agent["id"]: agent for agent in hub["agents"]}
+        name_counts: dict[str, int] = {}
+        for agent in agents.values():
+            name = agent["name"]
+            name_counts[name] = name_counts.get(name, 0) + 1
+        for agent_id in buttons.keys() - agents.keys():
+            buttons.pop(agent_id).destroy()
+        # Put new entries nearest the pinned Hub, within easy reach in the scrollable rail.
+        for agent_id, agent in reversed(agents.items()):
+            name = agent["name"]
+            label = f"{name} ({agent_id})" if name_counts[name] > 1 else name
+            kind = "Agent" if agent["type"] == "agent" else "Web App"
+            if agent_id not in buttons:
+                buttons[agent_id] = ctk.CTkButton(
+                    panel, anchor="w", height=30, corner_radius=8,
+                    font=ctk.CTkFont(size=12), fg_color="transparent",
+                    hover_color=THEME_SUB_BG, text_color=THEME_TEXT_MUTED,
+                    command=lambda aid=agent_id: self._open_agent_hub_sidebar_app(aid),
+                )
+            button = buttons[agent_id]
+            button.configure(text=f"  {label} - {kind}", state="normal" if hub["enabled"] and agent["enabled"] else "disabled")
+            button.pack_forget()
+            button.pack(fill="x", pady=2)
+
+    def _open_agent_hub_sidebar_app(self, agent_id: str):
+        hub = self._agent_hub_config()
+        agent = get_agent(hub, agent_id)
+        if not hub["enabled"] or not agent or not agent["enabled"]:
+            return
+        self._modern_active_tab = f"agent_hub:{agent_id}"
+        self._show_agent_hub_agent(agent_id, persist=True)
+        self._switch_to_agent_hub_tab()
+        self._sync_modern_layout()
+
+    def _update_agent_hub_sidebar_highlight(self, current_tab: str):
+        current_id = self.__dict__.get("agent_hub_current_id") if current_tab == AGENT_HUB_TAB_KEY else None
+        for agent_id, button in self.__dict__.get("_agent_hub_sidebar_buttons", {}).items():
+            selected = agent_id == current_id and button.cget("state") == "normal"
+            button.configure(fg_color=THEME_ACCENT if selected else "transparent",
+                             text_color="#FFFFFF" if selected else THEME_TEXT_MUTED)
+
     def _agent_hub_config(self) -> dict[str, Any]:
         """Sanitized copy of the agent_hub config section."""
         return normalize_agent_hub((self.__dict__.get("config_data") or {}).get("agent_hub"))
 
-    def _get_agent_hub_current_agent(self) -> dict[str, Any] | None:
+    def _get_agent_hub_current_agent(self, *, include_web_apps: bool = False) -> dict[str, Any] | None:
         hub = self._agent_hub_config()
         cur_id = self.__dict__.get("agent_hub_current_id") or ""
         if cur_id:
             agent = get_agent(hub, cur_id)
-            if agent is not None and agent.get("enabled", True):
+            if agent is not None and agent["enabled"] and (include_web_apps or agent["type"] == "agent"):
                 return agent
-        return get_active_agent(hub)
+        return get_active_agent(hub, include_web_apps=include_web_apps)
 
-    def _agent_hub_label_map(self) -> dict[str, str]:
+    def _agent_hub_label_map(self, *, include_web_apps: bool = True) -> dict[str, str]:
         """Dropdown label -> agent id for enabled agents (names disambiguated by id when duplicated)."""
-        agents = agent_hub_enabled_agents(self._agent_hub_config())
+        agents = agent_hub_enabled_agents(self._agent_hub_config(), include_web_apps=include_web_apps)
         names = [a["name"] for a in agents]
         out: dict[str, str] = {}
         for a in agents:
@@ -2204,7 +2978,7 @@ class MammouthControlCenter(ctk.CTk):
         """Scheduler target labels for the Agent Hub (active agent + each enabled agent)."""
         if not self._is_provider_tab_enabled("agent_hub"):
             return {}
-        label_map = self._agent_hub_label_map()
+        label_map = self._agent_hub_label_map(include_web_apps=False)
         if not label_map:
             return {}
         opts = {"🧭 Agent Hub Chat": "agent_web"}
@@ -2213,7 +2987,8 @@ class MammouthControlCenter(ctk.CTk):
         return opts
 
     def _setup_agent_hub_tab(self):
-        self.agent_hub_browsers: dict[str, MammouthBrowserFrame] = {}
+        self.agent_hub_browsers: dict[str, DefrostrBrowserFrame] = {}
+        self._agent_hub_frame_types: dict[str, str] = {}
         self.agent_hub_current_id = ""
         self._agent_hub_sign_in_running = False
         self.tab_agent_hub.configure(fg_color=THEME_BG)
@@ -2261,13 +3036,44 @@ class MammouthControlCenter(ctk.CTk):
         self.btn_agent_hub_reload.pack(side="left", padx=4, pady=6)
         self.btn_agent_hub_sign_in = ctk.CTkButton(bar, text="🔑 Sign in", width=96, command=self._agent_hub_sign_in, **btn_style)
         self.btn_agent_hub_sign_in.pack(side="left", padx=4, pady=6)
-        self.btn_agent_hub_manage = ctk.CTkButton(
-            bar, text="⚙️ Manage Agents", width=140,
-            command=lambda: self._select_nav_tab("⚙️ Settings"), **btn_style
+        actions = ctk.CTkFrame(self.agent_hub_frame, fg_color=THEME_HEADER_BG, corner_radius=0)
+        actions.pack(fill="x")
+        ctk.CTkLabel(
+            actions, text="Your chat web apps", font=ctk.CTkFont(size=13, weight="bold"),
+            text_color=THEME_TEXT_PRIMARY,
+        ).pack(side="left", padx=(12, 8), pady=8)
+        self.btn_agent_hub_add_app = ctk.CTkButton(
+            actions, text="+ Add Agent or Web App", width=150, height=28,
+            fg_color="#0F766E", hover_color="#115E59", text_color="#FFFFFF",
+            font=ctk.CTkFont(size=12, weight="bold"), command=self._open_agent_hub_editor,
         )
-        self.btn_agent_hub_manage.pack(side="right", padx=8, pady=6)
+        self.btn_agent_hub_add_app.pack(side="left", padx=4, pady=8)
+        self.btn_agent_hub_manage = ctk.CTkButton(
+            actions, text="Manage Chat Web Apps", width=155,
+            command=self._open_agent_hub_settings, **btn_style,
+        )
+        self.btn_agent_hub_manage.pack(side="left", padx=4, pady=8)
 
-        self.agent_hub_hint_bar = ctk.CTkFrame(self.agent_hub_frame, corner_radius=0, fg_color=("#F0FDFA", "#13302C"))
+        self.agent_hub_hint_bar = ctk.CTkFrame(
+            self.agent_hub_frame,
+            corner_radius=0,
+            fg_color=("#F0FDFA", "#051917"),
+            border_width=1,
+            border_color=("#99F6E4", "#134E4A")
+        )
+        btn_close_hub_hint = ctk.CTkButton(
+            self.agent_hub_hint_bar,
+            text="✕",
+            width=24,
+            height=22,
+            corner_radius=6,
+            fg_color="transparent",
+            hover_color=("#CCFBF1", "#133A35"),
+            text_color=("#115E59", "#5EEAD4"),
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=lambda: self.agent_hub_hint_bar.pack_forget()
+        )
+        btn_close_hub_hint.pack(side="right", padx=(4, 8), pady=4)
         self.lbl_agent_hub_hint = ctk.CTkLabel(
             self.agent_hub_hint_bar,
             text="",
@@ -2275,52 +3081,38 @@ class MammouthControlCenter(ctk.CTk):
             text_color=("#115E59", "#99F6E4"),
             anchor="w",
             justify="left",
-            wraplength=1040,
+            wraplength=680,
         )
-        self.lbl_agent_hub_hint.pack(side="left", fill="x", expand=True, padx=10, pady=5)
-        ctk.CTkButton(
-            self.agent_hub_hint_bar,
-            text="✕",
-            width=22,
-            height=20,
-            corner_radius=4,
-            fg_color="transparent",
-            hover_color=("#CCFBF1", "#1E3A36"),
-            text_color=("#115E59", "#99F6E4"),
-            font=ctk.CTkFont(size=11, weight="bold"),
-            command=lambda: self.agent_hub_hint_bar.pack_forget()
-        ).pack(side="right", padx=6, pady=4)
+        self.lbl_agent_hub_hint.pack(side="left", fill="x", expand=True, padx=(10, 4), pady=5)
+        self._hub_hint_wrap_last = 680
+
+        def _update_hub_hint_wrap(event):
+            try:
+                scale = float(self.agent_hub_hint_bar._get_widget_scaling()) or 1.0
+            except Exception:
+                scale = 1.0
+            avail_logical = max(240, int(event.width / scale) - 56)
+            if abs(avail_logical - self._hub_hint_wrap_last) >= 8:
+                self._hub_hint_wrap_last = avail_logical
+                self.lbl_agent_hub_hint.configure(wraplength=avail_logical)
+
+        self.agent_hub_hint_bar.bind("<Configure>", _update_hub_hint_wrap)
 
         self.agent_hub_container = ctk.CTkFrame(self.agent_hub_frame, fg_color=THEME_BG, corner_radius=0)
         self.agent_hub_container.pack(fill="both", expand=True, padx=0, pady=0)
 
         self.agent_hub_empty = ctk.CTkFrame(self.agent_hub_container, fg_color="transparent")
         ctk.CTkLabel(self.agent_hub_empty, text="🧭", font=ctk.CTkFont(size=44)).pack(pady=(0, 8))
-        ctk.CTkLabel(
-            self.agent_hub_empty,
-            text="No agents configured yet",
-            font=ctk.CTkFont(size=16, weight="bold"),
-            text_color=THEME_TEXT_PRIMARY
-        ).pack()
-        ctk.CTkLabel(
-            self.agent_hub_empty,
-            text=(
-                "Embed any self-hosted agent web UI (e.g. Hermes Agent, OpenClaw, LM Studio, Bionic GPT).\n"
-                "Add one under ⚙️ Settings → 🧭 Agent Hub. Each agent gets its own isolated browser profile."
-            ),
-            font=ctk.CTkFont(size=12),
-            text_color=THEME_TEXT_MUTED,
-            justify="center"
-        ).pack(pady=(4, 12))
-        ctk.CTkButton(
-            self.agent_hub_empty,
-            text="⚙️ Open Settings",
-            fg_color=THEME_ACCENT,
-            hover_color=THEME_ACCENT_HOVER,
-            text_color="#FFFFFF",
-            font=ctk.CTkFont(weight="bold"),
-            command=lambda: self._select_nav_tab("⚙️ Settings")
-        ).pack()
+        self.lbl_agent_hub_empty_title = ctk.CTkLabel(
+            self.agent_hub_empty, text="", font=ctk.CTkFont(size=16, weight="bold"),
+            text_color=THEME_TEXT_PRIMARY,
+        )
+        self.lbl_agent_hub_empty_title.pack()
+        self.lbl_agent_hub_empty_text = ctk.CTkLabel(
+            self.agent_hub_empty, text="", font=ctk.CTkFont(size=12),
+            text_color=THEME_TEXT_MUTED, justify="center", wraplength=355,
+        )
+        self.lbl_agent_hub_empty_text.pack(pady=(4, 12))
 
         self._refresh_agent_hub_selector()
 
@@ -2357,21 +3149,23 @@ class MammouthControlCenter(ctk.CTk):
         if "opt_agent_hub_agent" not in self.__dict__:
             return
         hub = self._agent_hub_config()
-        label_map = self._agent_hub_label_map()
+        self._refresh_agent_hub_sidebar(hub)
+        label_map = self._agent_hub_label_map() if hub["enabled"] else {}
         browsers = self.__dict__.get("agent_hub_browsers") or {}
-        known_ids = {a["id"] for a in hub["agents"] if a.get("enabled", True)}
+        known_ids = set(label_map.values())
 
-        # Drop frames of removed/disabled agents; keep live ones in sync with edited URLs/selectors
+        # Recreate frames when the URL/profile changes; update live selectors in place.
         for aid in list(browsers.keys()):
             agent = get_agent(hub, aid)
             if aid not in known_ids or agent is None:
                 self._destroy_agent_hub_browser(aid)
                 continue
             br = browsers[aid]
-            if os.path.normcase(resolve_profile_dir(agent, BASE_DIR)) != os.path.normcase(str(getattr(br, "profile_dir", ""))):
+            if (aid not in self._agent_hub_frame_types or self._agent_hub_frame_types[aid] != agent["type"]
+                    or br.start_url != agent["url"] or os.path.normcase(resolve_profile_dir(agent, BASE_DIR))
+                    != os.path.normcase(str(br.profile_dir))):
                 self._destroy_agent_hub_browser(aid)
                 continue
-            br.start_url = agent["url"]
             br.composer_selector = agent.get("composer_selector", "")
             br.send_selector = agent.get("send_selector", "")
             br.response_selector = agent.get("response_selector", "")
@@ -2379,8 +3173,20 @@ class MammouthControlCenter(ctk.CTk):
         if not label_map:
             self.agent_hub_current_id = ""
             try:
-                self.opt_agent_hub_agent.configure(values=["(no agents configured)"])
-                self.opt_agent_hub_agent.set("(no agents configured)")
+                if not hub["enabled"]:
+                    title = "Agent Hub is off"
+                    detail = ("Add or manage your chat web apps here. To open them, turn on Enable Agent Hub "
+                              "under Manage Chat Web Apps, then save Settings.")
+                elif hub["agents"]:
+                    title = "No enabled chat web apps"
+                    detail = "Add a chat web app or enable an existing one under Manage Chat Web Apps."
+                else:
+                    title = "No chat web apps yet"
+                    detail = "Add your own chat web app using its HTTP or HTTPS address, including self-hosted apps."
+                self.lbl_agent_hub_empty_title.configure(text=title)
+                self.lbl_agent_hub_empty_text.configure(text=detail)
+                self.opt_agent_hub_agent.configure(values=[title], state="disabled")
+                self.opt_agent_hub_agent.set(title)
                 self.btn_agent_hub_reload.configure(state="disabled")
                 self.btn_agent_hub_sign_in.configure(state="disabled")
                 self.agent_hub_empty.place(relx=0.5, rely=0.45, anchor="center")
@@ -2392,16 +3198,17 @@ class MammouthControlCenter(ctk.CTk):
         try:
             self.agent_hub_empty.place_forget()
             self.btn_agent_hub_reload.configure(state="normal")
-            self.opt_agent_hub_agent.configure(values=list(label_map.keys()))
+            self.opt_agent_hub_agent.configure(values=list(label_map), state="normal")
         except Exception:
             pass
-        current = self._get_agent_hub_current_agent()
+        current = self._get_agent_hub_current_agent(include_web_apps=True)
         if current is not None:
             self._show_agent_hub_agent(current["id"], persist=False)
 
     def _destroy_agent_hub_browser(self, agent_id: str):
         browsers = self.__dict__.get("agent_hub_browsers") or {}
         br = browsers.pop(agent_id, None)
+        self._agent_hub_frame_types.pop(agent_id, None)
         if br is None:
             return
         try:
@@ -2416,22 +3223,20 @@ class MammouthControlCenter(ctk.CTk):
     def _get_agent_hub_browser(self, agent_id: str | None = None, create: bool = False):
         """Browser frame of an agent (default: current agent); created lazily when create=True."""
         browsers = self.__dict__.get("agent_hub_browsers")
-        if browsers is None:
+        if browsers is None or not self._is_provider_tab_enabled("agent_hub"):
             return None
-        if not agent_id:
-            current = self._get_agent_hub_current_agent()
-            if current is None:
-                return None
-            agent_id = current["id"]
+        agent = self._get_agent_hub_current_agent(include_web_apps=True) if not agent_id else get_agent(self._agent_hub_config(), agent_id)
+        if agent is None or not agent.get("enabled", True):
+            return None
+        agent_id = agent["id"]
         if agent_id in browsers:
             return browsers[agent_id]
         if not create:
             return None
-        agent = get_agent(self._agent_hub_config(), agent_id)
         container = self.__dict__.get("agent_hub_container")
-        if agent is None or container is None:
+        if container is None:
             return None
-        br = MammouthBrowserFrame(
+        br = DefrostrBrowserFrame(
             container,
             get_mcp_url_cb=self._calculate_active_endpoint_url,
             start_url=agent["url"],
@@ -2439,20 +3244,23 @@ class MammouthControlCenter(ctk.CTk):
             screenshot_cb=self._take_and_copy_screenshot,
             zen_toggle_cb=self.toggle_zen_mode,
             brand_name=f"{agent['name']} (Agent Hub)",
+            embedded_only=True,
             log_cb=self._log,
             composer_selector=agent.get("composer_selector", ""),
             send_selector=agent.get("send_selector", ""),
             response_selector=agent.get("response_selector", ""),
         )
         browsers[agent_id] = br
-        self._wire_tab_bridge(br, f"agent_web:{agent_id}")
+        self._agent_hub_frame_types[agent_id] = agent["type"]
+        if agent["type"] == "agent":
+            self._wire_tab_bridge(br, f"agent_web:{agent_id}")
         return br
 
     def _show_agent_hub_agent(self, agent_id: str, persist: bool = True):
         """Make an agent the visible/current one in the hub (creating its frame lazily)."""
         hub = self._agent_hub_config()
         agent = get_agent(hub, agent_id)
-        if agent is None or not agent.get("enabled", True):
+        if not hub["enabled"] or agent is None or not agent.get("enabled", True):
             return
         self.agent_hub_current_id = agent["id"]
         browsers = self.__dict__.get("agent_hub_browsers") or {}
@@ -2482,6 +3290,7 @@ class MammouthControlCenter(ctk.CTk):
             except Exception:
                 pass
             self._update_agent_hub_visibility()
+        self._update_agent_hub_sidebar_highlight(self.tabview.get())
         if not self.__dict__.get("_agent_hub_sign_in_running"):
             self._set_agent_hub_hint(self._agent_hub_default_hint(agent))
         if persist:
@@ -2503,6 +3312,7 @@ class MammouthControlCenter(ctk.CTk):
                 hub_visible = self.tabview.get() == AGENT_HUB_TAB_KEY
             except Exception:
                 hub_visible = False
+        hub_visible = hub_visible and self._is_provider_tab_enabled("agent_hub")
         cur_id = self.__dict__.get("agent_hub_current_id") or ""
         for aid, br in browsers.items():
             try:
@@ -2523,7 +3333,7 @@ class MammouthControlCenter(ctk.CTk):
     def _agent_hub_reload(self):
         br = self._get_agent_hub_browser(create=True)
         if br is None:
-            self._set_agent_hub_hint("No agent selected. Add one under ⚙️ Settings → 🧭 Agent Hub.")
+            self._set_agent_hub_hint("No chat web app selected. Choose an app or use Add Agent or Web App.")
             return
         if getattr(br, "is_embedded", False):
             br.reload()
@@ -2532,9 +3342,13 @@ class MammouthControlCenter(ctk.CTk):
 
     def _agent_hub_sign_in(self):
         """Run the current agent's optional sign-in command in the background and open its one-use link."""
-        agent = self._get_agent_hub_current_agent()
+        if not self._is_provider_tab_enabled("agent_hub"):
+            return
+        agent = self._get_agent_hub_current_agent(include_web_apps=True)
+        if agent is not None and agent["type"] != "agent":
+            return
         if agent is None:
-            self._set_agent_hub_hint("No agent selected. Add one under ⚙️ Settings → 🧭 Agent Hub.")
+            self._set_agent_hub_hint("No chat web app selected. Choose an app or use Add Agent or Web App.")
             return
         if not agent.get("sign_in_command"):
             self._set_agent_hub_hint(
@@ -2572,7 +3386,12 @@ class MammouthControlCenter(ctk.CTk):
             self.btn_agent_hub_sign_in.configure(text="🔑 Sign in", state="normal")
         except Exception:
             pass
-        name = agent["name"] if agent else agent_id
+        if not self._is_provider_tab_enabled("agent_hub") or not agent or agent["type"] != "agent" or not agent["enabled"]:
+            if isinstance(result, dict):
+                result["url"] = None
+            self._refresh_agent_hub_selector()
+            return
+        name = agent["name"]
         link = result.get("url") if isinstance(result, dict) else None
         if isinstance(result, dict):
             result["url"] = None
@@ -2581,9 +3400,6 @@ class MammouthControlCenter(ctk.CTk):
             message = result.get("message", "Sign-in failed.") if isinstance(result, dict) else "Sign-in failed."
             self._log(f"[AGENT HUB] Sign-in for '{agent_id}' failed ({reason}).")
             self._set_agent_hub_hint(f"⚠️ {message}")
-            return
-        if agent is None:
-            self._log(f"[AGENT HUB] Sign-in link obtained but agent '{agent_id}' no longer exists; discarded.")
             return
         if self.__dict__.get("agent_hub_current_id") != agent_id:
             self._show_agent_hub_agent(agent_id, persist=False)
@@ -2598,23 +3414,42 @@ class MammouthControlCenter(ctk.CTk):
             self._set_agent_hub_hint("⚠️ Sign-in link obtained, but the embedded browser (WebView2) is unavailable.")
 
     # ----- Settings: Agent Hub editor -----
+    def _open_agent_hub_settings(self):
+        shell = self.__dict__.get("modern_shell")
+        modern_on = bool(self.config_data.get("server", {}).get("modern_ui", True))
+        if shell is not None and shell.is_embedded and modern_on:
+            self._modern_active_tab = "settings"
+            self._sync_modern_layout()
+            shell.open_view("settings", "hub")
+            return
+        self._select_nav_tab(self._settings_tab_key)
+        group = self.agent_hub_settings_group
+        scroll = group.master
+        self.update_idletasks()
+        canvas = getattr(scroll, "_parent_canvas", None)
+        if canvas is None and hasattr(scroll, "master"):
+            canvas = getattr(scroll.master, "_parent_canvas", None) or (scroll.master if hasattr(scroll.master, "yview_moveto") else None)
+        if canvas is not None:
+            total_h = max(scroll.winfo_reqheight(), scroll.winfo_height(), 1)
+            canvas.yview_moveto(min(max(group.winfo_y() / total_h, 0.0), 1.0))
+
     def _setup_agent_hub_settings_group(self, parent):
         group = ctk.CTkFrame(parent, fg_color=THEME_CARD_BG, border_width=1, border_color=THEME_CARD_BORDER, corner_radius=10)
         group.pack(fill="x", pady=6)
         self.agent_hub_settings_group = group
         ctk.CTkLabel(
             group,
-            text="🧭 Agent Hub (self-hosted agent web UIs)",
+            text="Agent Hub - Manage Chat Web Apps",
             font=ctk.CTkFont(size=15, weight="bold"),
             text_color=THEME_TEXT_PRIMARY
         ).pack(anchor="w", padx=15, pady=(15, 4))
         ctk.CTkLabel(
             group,
             text=(
-                "Embed any self-hosted agent web UI (e.g. Hermes Agent, OpenClaw, LM Studio, Bionic GPT) in the 🧭 Agent Hub tab. "
-                "Each agent gets its own isolated browser profile. Optional sign-in command: an argument list run without a shell "
-                "(30 s timeout); its first http(s) link is opened only when its host matches the agent URL, and is never logged or stored. "
-                "Show the tab via 'Visible Provider Tabs' above."
+                "Add, edit, or remove your chat web apps. Each app appears in the sidebar and has its own browser profile. "
+                "Optional sign-in commands run without a shell (30 s timeout); a link opens only when its host "
+                "matches the app URL and is never logged or stored. Turning off Agent Hub stops app access "
+                "without hiding this section or deleting your apps."
             ),
             font=ctk.CTkFont(size=11),
             text_color=THEME_TEXT_MUTED,
@@ -2622,13 +3457,18 @@ class MammouthControlCenter(ctk.CTk):
             justify="left",
             wraplength=900
         ).pack(anchor="w", padx=15, pady=(0, 8))
+        self.var_show_agent_hub_tab = ctk.BooleanVar(value=self._is_provider_tab_enabled("agent_hub"))
+        ctk.CTkSwitch(
+            group, text="Enable Agent Hub", variable=self.var_show_agent_hub_tab,
+            progress_color="#14B8A6",
+        ).pack(anchor="w", padx=15, pady=(0, 8))
         self.agent_hub_settings_list = ctk.CTkFrame(group, fg_color="transparent")
         self.agent_hub_settings_list.pack(fill="x", padx=15, pady=(0, 6))
         f_btns = ctk.CTkFrame(group, fg_color="transparent")
         f_btns.pack(fill="x", padx=15, pady=(0, 15))
         self.btn_agent_hub_add = ctk.CTkButton(
             f_btns,
-            text="➕ Add Agent",
+            text="+ Add Agent or Web App",
             width=130,
             height=30,
             fg_color=("#0F766E", "#14B8A6"),
@@ -2653,7 +3493,7 @@ class MammouthControlCenter(ctk.CTk):
         if not hub["agents"]:
             ctk.CTkLabel(
                 lst,
-                text="No agents configured.",
+                text="No agents or web apps configured.",
                 font=ctk.CTkFont(size=12),
                 text_color=THEME_TEXT_MUTED
             ).pack(anchor="w", pady=2)
@@ -2661,6 +3501,7 @@ class MammouthControlCenter(ctk.CTk):
         for agent in hub["agents"]:
             row = ctk.CTkFrame(lst, fg_color=THEME_SUB_BG, corner_radius=6)
             row.pack(fill="x", pady=2)
+            kind_label = "Agent" if agent.get("type", "agent") == "agent" else "Web App"
             state = "" if agent.get("enabled", True) else "  (disabled)"
             active = "  ★ active" if agent["id"] == hub["active"] else ""
             extras = []
@@ -2671,7 +3512,7 @@ class MammouthControlCenter(ctk.CTk):
             extra_txt = f"  ·  {', '.join(extras)}" if extras else ""
             ctk.CTkLabel(
                 row,
-                text=f"{agent['name']}  [{agent['id']}]  —  {agent['url']}{extra_txt}{state}{active}",
+                text=f"{agent['name']}  [{kind_label}]  [{agent['id']}]  —  {agent['url']}{extra_txt}{state}{active}",
                 font=ctk.CTkFont(size=12, weight="bold"),
                 text_color=THEME_TEXT_PRIMARY,
                 anchor="w"
@@ -2693,26 +3534,12 @@ class MammouthControlCenter(ctk.CTk):
         """Validate + persist one agent entry. Returns (ok, error, warnings)."""
         raw_hub = (self.__dict__.get("config_data") or {}).get("agent_hub")
         raw_hub = raw_hub if isinstance(raw_hub, dict) else {}
-        had_agents = bool(normalize_agent_hub(raw_hub)["agents"])
         new_hub, err, warnings = upsert_agent(raw_hub, entry, original_id=original_id)
         if new_hub is None:
             return False, err, []
-        if not had_agents and not new_hub.get("enabled"):
-            # First agent: show the hub tab right away
-            new_hub["enabled"] = True
-            if "var_show_agent_hub_tab" in self.__dict__:
-                try:
-                    self.var_show_agent_hub_tab.set(True)
-                except Exception:
-                    pass
-        previous = copy.deepcopy(raw_hub) if raw_hub else None
+        if not save_config({**self.config_data, "agent_hub": new_hub}):
+            return False, "Could not save configuration.", []
         self.config_data["agent_hub"] = new_hub
-        try:
-            save_config(self.config_data)
-        except Exception as ex:
-            if previous is not None:
-                self.config_data["agent_hub"] = previous
-            return False, f"Could not save configuration ({type(ex).__name__}).", []
         orig = str(original_id or "").strip().lower()
         new_id = str(entry.get("id") or "").strip().lower()
         if orig and new_id and orig != new_id:
@@ -2730,14 +3557,10 @@ class MammouthControlCenter(ctk.CTk):
         if not isinstance(raw_hub, dict):
             return False
         new_hub = remove_agent(raw_hub, agent_id)
-        previous = copy.deepcopy(raw_hub)
-        self.config_data["agent_hub"] = new_hub
-        try:
-            save_config(self.config_data)
-        except Exception as ex:
-            self.config_data["agent_hub"] = previous
-            self._log(f"[AGENT HUB WARNING] Could not save configuration: {type(ex).__name__}")
+        if not save_config({**self.config_data, "agent_hub": new_hub}):
+            self._log("[AGENT HUB WARNING] Could not save configuration.")
             return False
+        self.config_data["agent_hub"] = new_hub
         self._destroy_agent_hub_browser(agent_id)
         if self.__dict__.get("agent_hub_current_id") == agent_id:
             self.agent_hub_current_id = ""
@@ -2753,13 +3576,14 @@ class MammouthControlCenter(ctk.CTk):
             f"Remove agent '{agent_id}' from the Agent Hub?\n\nIts browser profile folder (logins, cookies) stays on disk.",
             parent=self,
         ):
-            self._remove_agent_hub_entry(agent_id)
+            if not self._remove_agent_hub_entry(agent_id):
+                messagebox.showerror("Agent Hub", "Could not remove the chat web app.", parent=self)
 
     def _open_agent_hub_editor(self, agent_id: str | None = None):
         """Modal dialog to add or edit an Agent Hub entry."""
         existing = get_agent(self._agent_hub_config(), agent_id) if agent_id else None
         dlg = ctk.CTkToplevel(self)
-        dlg.title("Edit Agent" if existing else "Add Agent")
+        dlg.title("Edit Agent or Web App" if existing else "Add Agent or Web App")
         fit_window_to_screen(dlg, 640, 640, min_width=420, min_height=300, anchor=self)
         try:
             dlg.transient(self)
@@ -2772,7 +3596,7 @@ class MammouthControlCenter(ctk.CTk):
         dlg.body = content
         ctk.CTkLabel(
             content,
-            text="🧭 Agent Hub Entry",
+            text="Edit Agent or Web App" if existing else "Add Agent or Web App",
             font=ctk.CTkFont(size=17, weight="bold"),
             text_color=THEME_TEXT_PRIMARY
         ).pack(anchor="w", pady=(0, 10))
@@ -2785,9 +3609,16 @@ class MammouthControlCenter(ctk.CTk):
             ent.pack(fill="x", pady=(2, 8))
             return ent
 
-        ent_name = _row("Display name:", "e.g. My Agent", existing["name"] if existing else "")
-        ent_id = _row("ID (a-z, 0-9, -, _; used for the profile folder and 'agent_web:<id>'):", "auto from name", existing["id"] if existing else "")
-        ent_url = _row("Web UI URL (http/https):", "e.g. http://127.0.0.1:8080/", existing["url"] if existing else "")
+        ent_name = _row("Display name:", "e.g. My Chat App", existing["name"] if existing else "")
+        ent_url = _row("Chat web app URL (HTTP or HTTPS):", "e.g. https://chat.example.com/", existing["url"] if existing else "")
+        ent_id = _row("ID (optional; generated from the name):", "auto from name", existing["id"] if existing else "")
+        kind_labels = {"Agent": "agent", "Web App": "web_app"}
+        var_kind = ctk.StringVar(value="Agent" if existing and existing["type"] == "agent" else "Web App")
+        ctk.CTkLabel(content, text="Type:").pack(anchor="w")
+        kind_picker = ctk.CTkOptionMenu(content, values=list(kind_labels), variable=var_kind)
+        kind_picker.pack(anchor="w", pady=(2, 4))
+        ctk.CTkLabel(content, text="Web App: browse only. Agent: optional sign-in and automation.",
+                     text_color=THEME_TEXT_MUTED, wraplength=355, justify="left").pack(anchor="w", pady=(0, 8))
         ent_cmd = _row(
             "Sign-in command (optional; run without a shell; first link with the same host is opened):",
             "e.g. mytool login --print-link",
@@ -2796,6 +3627,13 @@ class MammouthControlCenter(ctk.CTk):
         ent_composer = _row("Composer CSS selector (optional):", "e.g. textarea#prompt", existing.get("composer_selector", "") if existing else "")
         ent_send = _row("Send button CSS selector (optional):", "e.g. button[type=submit]", existing.get("send_selector", "") if existing else "")
         ent_response = _row("Answer message CSS selector (optional, used to read answers back):", "e.g. div.assistant-message", existing.get("response_selector", "") if existing else "")
+        def _sync_kind(label):
+            state = "normal" if kind_labels[label] == "agent" else "disabled"
+            for field in (ent_cmd, ent_composer, ent_send, ent_response):
+                field.configure(state=state)
+
+        kind_picker.configure(command=_sync_kind)
+        _sync_kind(var_kind.get())
         var_enabled = ctk.BooleanVar(value=bool(existing.get("enabled", True)) if existing else True)
         ctk.CTkCheckBox(content, text="Enabled", variable=var_enabled).pack(anchor="w", pady=(2, 10))
 
@@ -2806,6 +3644,7 @@ class MammouthControlCenter(ctk.CTk):
                 "id": new_id,
                 "name": name or new_id,
                 "url": ent_url.get().strip(),
+                "type": kind_labels[var_kind.get()],
                 "enabled": bool(var_enabled.get()),
                 "sign_in_command": ent_cmd.get().strip(),
                 "composer_selector": ent_composer.get().strip(),
@@ -2861,26 +3700,32 @@ class MammouthControlCenter(ctk.CTk):
         return True
 
     def _apply_provider_tab_visibility(self):
-        """Show or hide AI provider tabs across Sidebar, Header, Dashboard, and Default Chat Tab selector."""
+        """Update provider shortcuts and chat defaults; keep Agent Hub navigation pinned."""
         specs = self._provider_specs()
         enabled_keys = [k for k, *_ in specs if self._is_provider_tab_enabled(k)]
 
         # 1. Sidebar navigation buttons
         nav_btns = self.__dict__.get("_nav_buttons")
         if isinstance(nav_btns, dict):
-            for _, tab_key, _, _, _, _ in specs:
+            for p_key, tab_key, _, _, _, _ in specs:
+                if p_key == "agent_hub":
+                    continue  # Keep the pinned row in its original position.
                 btn = nav_btns.get(tab_key)
                 if btn is not None:
                     try:
                         btn.pack_forget()
                     except Exception:
                         pass
+            builtin_anchor = next(
+                (nav_btns[k] for k in self._BUILTIN_WEB_APPS if nav_btns.get(k) is not None and nav_btns[k].winfo_manager() == "pack"),
+                None,
+            )
             for p_key, tab_key, _, _, _, _ in specs:
-                if p_key in enabled_keys:
+                if p_key != "agent_hub" and p_key in enabled_keys:
                     btn = nav_btns.get(tab_key)
                     if btn is not None:
                         try:
-                            btn.pack(fill="x", padx=10, pady=2)
+                            btn.pack(fill="x", padx=10, pady=2, **({"before": builtin_anchor} if builtin_anchor is not None else {}))
                         except Exception:
                             pass
 
@@ -2894,7 +3739,7 @@ class MammouthControlCenter(ctk.CTk):
                 except Exception:
                     pass
         for p_key, _, _, _, top_attr, _ in specs:
-            if p_key in enabled_keys:
+            if p_key == "agent_hub" or p_key in enabled_keys:
                 btn = self.__dict__.get(top_attr)
                 if btn is not None:
                     try:
@@ -2916,7 +3761,7 @@ class MammouthControlCenter(ctk.CTk):
                 except Exception:
                     pass
         for p_key, _, _, _, _, dash_attr in specs:
-            if p_key in enabled_keys:
+            if p_key == "agent_hub" or p_key in enabled_keys:
                 btn = self.__dict__.get(dash_attr)
                 if btn is not None:
                     try:
@@ -2967,7 +3812,7 @@ class MammouthControlCenter(ctk.CTk):
             try:
                 cur_tab = tabview.get()
                 all_chat_tabs = {tab_k for _, tab_k, _, _, _, _ in specs}
-                if cur_tab in all_chat_tabs and cur_tab not in enabled_tab_keys:
+                if cur_tab != AGENT_HUB_TAB_KEY and cur_tab in all_chat_tabs and cur_tab not in enabled_tab_keys:
                     self._select_nav_tab("📊 Dashboard & Live Console")
             except Exception:
                 pass
@@ -2989,6 +3834,8 @@ class MammouthControlCenter(ctk.CTk):
                 return self._get_agent_hub_current_agent() is not None
             return True
 
+        if key in self._BUILTIN_WEB_APPS and key not in self._hidden_shortcuts() and "_builtin_web_app_tabs" in self.__dict__:
+            return key
         if key in tab_browser_map:
             p_key, attr_name = tab_browser_map[key]
             if _usable(p_key, attr_name):
@@ -3011,6 +3858,9 @@ class MammouthControlCenter(ctk.CTk):
             return self.__dict__.get("gemini_browser")
         if tab_key == AGENT_HUB_TAB_KEY and "agent_hub_frame" in self.__dict__:
             return self._get_agent_hub_browser(create=True)
+        if tab_key in self._BUILTIN_WEB_APPS and "_builtin_web_app_tabs" in self.__dict__:
+            self._update_builtin_web_apps(tab_key)
+            return (self.__dict__.get("_builtin_web_app_frames") or {}).get(tab_key)
         return self.__dict__.get("mammouth_browser")
 
     def toggle_zen_mode(self, enable: bool | None = None):
@@ -3058,10 +3908,12 @@ class MammouthControlCenter(ctk.CTk):
                     border_color=THEME_BTN_SEC_BORDER
                 )
             hub_browsers = list((self.__dict__.get("agent_hub_browsers") or {}).values())
-            for br in (self.__dict__.get("chatgpt_browser"), self.__dict__.get("claude_browser"), self.__dict__.get("gemini_browser"), self.__dict__.get("mammouth_browser"), *hub_browsers):
+            builtin_browsers = list((self.__dict__.get("_builtin_web_app_frames") or {}).values())
+            for br in (self.__dict__.get("chatgpt_browser"), self.__dict__.get("claude_browser"), self.__dict__.get("gemini_browser"), self.__dict__.get("mammouth_browser"), *hub_browsers, *builtin_browsers):
                 if br and hasattr(br, "set_zen_state"):
                     br.set_zen_state(False)
             self._log("[ZEN MODE] Deactivated Zen Mode (Standard Cockpit layout restored).")
+        self._sync_modern_layout()
 
     def _init_global_hotkey(self):
         """Initialize global hotkeys (Cockpit summon, Screen Copilot, Smart Clipboard) using Win32 RegisterHotKey."""
@@ -3124,7 +3976,7 @@ class MammouthControlCenter(ctk.CTk):
                 self._log(f"[SMART CLIPBOARD] Hotkey registration error: {e}")
 
     def _summon_cockpit_to_foreground(self):
-        """Summon and activate the Defroster Cockpit window to the foreground."""
+        """Summon and activate the Defrostr Cockpit window to the foreground."""
         try:
             import ctypes
             user32 = ctypes.windll.user32
@@ -3348,7 +4200,7 @@ class MammouthControlCenter(ctk.CTk):
             chk_screen = "✓ " if cur_mode == "monitor" else "   "
 
             menu.add_command(
-                label=f"{chk_auto}⚡ Auto (Smart Active App - excludes Defroster)",
+                label=f"{chk_auto}⚡ Auto (Smart Active App - excludes Defrostr)",
                 command=lambda: self._set_screen_target("auto")
             )
             menu.add_command(
@@ -3562,6 +4414,10 @@ class MammouthControlCenter(ctk.CTk):
 
     def _switch_to_chat_tab(self, tab_key: str):
         self.active_chat_tab_key = tab_key
+        if tab_key == AGENT_HUB_TAB_KEY and self.__dict__.get("agent_hub_current_id"):
+            self._modern_active_tab = f"agent_hub:{self.__dict__['agent_hub_current_id']}"
+        else:
+            self._modern_active_tab = tab_key
         self.tabview.set(tab_key)
         if hasattr(self.tabview, "_segmented_button"):
             try:
@@ -3570,6 +4426,7 @@ class MammouthControlCenter(ctk.CTk):
                 pass
         self._update_nav_highlight(tab_key)
         self._on_tab_changed()
+        self._sync_modern_layout()
 
     def _switch_to_chatgpt_tab(self):
         self._switch_to_chat_tab("🤖 ChatGPT Web")
@@ -3604,7 +4461,7 @@ class MammouthControlCenter(ctk.CTk):
             setting == "agent_hub"
             and "agent_hub_frame" in self.__dict__
             and self._is_provider_tab_enabled("agent_hub")
-            and self._get_agent_hub_current_agent() is not None
+            and self._get_agent_hub_current_agent(include_web_apps=True) is not None
         ):
             return AGENT_HUB_TAB_KEY
         return None
@@ -3619,6 +4476,9 @@ class MammouthControlCenter(ctk.CTk):
     def _open_startup_tab(self, key: str | None = None):
         if key == AGENT_HUB_TAB_KEY:
             self._switch_to_agent_hub_tab()
+        elif key == "📊 Dashboard & Live Console":
+            self._modern_active_tab = "overview"
+            self._select_nav_tab(key)
         elif key is not None:
             self._select_nav_tab(key)
         elif self.config_data.get("embedded_browser", {}).get("auto_open_on_server_start", True):
@@ -3637,20 +4497,111 @@ class MammouthControlCenter(ctk.CTk):
             return
         hub = get_tab_control_hub()
         try:
-            frame.set_tab_bridge(self._tab_control_enabled(), lambda ev, t=target: hub.on_bridge_event(t, ev))
+            frame.set_tab_bridge(self._tab_control_enabled(), lambda ev, t=target: hub.on_bridge_event(t, ev),
+                                 lambda t=target: hub.on_navigation(t))
         except Exception:
             pass
 
     def _refresh_tab_bridges(self):
         for target, (_p, attr, _l, _t) in _TAB_TARGET_SPECS.items():
             self._wire_tab_bridge(self.__dict__.get(attr), target)
-        for agent_id, frame in (self.__dict__.get("agent_hub_browsers") or {}).items():
-            self._wire_tab_bridge(frame, f"agent_web:{agent_id}")
+        hub = self._agent_hub_config()
+        for agent in agent_hub_enabled_agents(hub) if hub["enabled"] else ():
+            frame = self.__dict__.get("agent_hub_browsers", {}).get(agent["id"])
+            self._wire_tab_bridge(frame, f"agent_web:{agent['id']}")
+
+    def _auto_track_chat_tasks_enabled(self) -> bool:
+        mods = (self.__dict__.get("config_data") or {}).get("modules") or {}
+        kb = mods.get("tasks_kanban") or {}
+        return bool(kb.get("enabled", True)) and bool(kb.get("auto_track_chat_tasks", True))
+
+    def _kanban_tracking_allowed(self) -> bool:
+        if not self._auto_track_chat_tasks_enabled():
+            return False
+        if os.environ.get("DEFROSTR_TEST_ISOLATION") == "1" and not self.__dict__.get("_allow_kanban_track_in_tests", False):
+            return False
+        return True
+
+    def _on_kanban_changed(self):
+        if self.__dict__.get("_is_destroyed", False) or "tk" not in self.__dict__ or not self.tk:
+            return
+        if self.__dict__.get("_kanban_push_pending", False):
+            return
+        self._kanban_push_pending = True
+
+        def _flush():
+            self._kanban_push_pending = False
+            if not self.__dict__.get("_is_destroyed", False):
+                self._push_modern_state()
+
+        try:
+            self.after(80, _flush)
+        except Exception:
+            self._kanban_push_pending = False
+
+    def _on_tab_control_task_event(self, phase: str, req: Any):
+        if not self._kanban_tracking_allowed():
+            return
+        try:
+            from modules.tasks_kanban import record_chat_task_finished, record_chat_task_started
+
+            if phase == "queued":
+                record_chat_task_started(
+                    target=str(getattr(req, "target", "") or ""),
+                    prompt=str(getattr(req, "prompt", "") or ""),
+                    source="tab_control",
+                    request_id=str(getattr(req, "id", "") or ""),
+                    status="todo",
+                    result_summary="Queued behind active chat tab task",
+                )
+            elif phase == "in_progress":
+                record_chat_task_started(
+                    target=str(getattr(req, "target", "") or ""),
+                    prompt=str(getattr(req, "prompt", "") or ""),
+                    source="tab_control",
+                    request_id=str(getattr(req, "id", "") or ""),
+                    status="in_progress",
+                    result_summary="Running in chat window…",
+                )
+            elif phase == "finished":
+                req_status = str(getattr(req, "status", "") or "")
+                ans_obj = getattr(req, "answer", None)
+                ans_text = str(ans_obj.get("text", "") if isinstance(ans_obj, dict) else (ans_obj or ""))
+                err_text = str(getattr(req, "error", "") or getattr(req, "error_code", "") or req_status)
+                if req_status == "done":
+                    record_chat_task_finished(
+                        request_id=str(getattr(req, "id", "") or ""),
+                        status="done",
+                        target=str(getattr(req, "target", "") or ""),
+                        prompt=str(getattr(req, "prompt", "") or ""),
+                        answer_text=ans_text,
+                        source="tab_control",
+                    )
+                else:
+                    record_chat_task_finished(
+                        request_id=str(getattr(req, "id", "") or ""),
+                        status="blocked",
+                        target=str(getattr(req, "target", "") or ""),
+                        prompt=str(getattr(req, "prompt", "") or ""),
+                        error_text=err_text,
+                        source="tab_control",
+                    )
+        except Exception as ex:
+            logger.debug("Tab-control Kanban tracking notice: %s", ex)
 
     def _init_tab_control(self):
         """Attach this window as tab-control host (the MCP tools fail closed without it)."""
         self._tab_host = CockpitTabHost(self)
-        get_tab_control_hub().attach_host(self._tab_host)
+        hub = get_tab_control_hub()
+        hub.attach_host(self._tab_host)
+        hub.set_task_observer(self._on_tab_control_task_event)
+        try:
+            from modules.tasks_kanban import register_listener as register_kanban_listener
+
+            register_kanban_listener(self._on_kanban_changed)
+            self._kanban_listener_registered = True
+        except Exception:
+            pass
         self._refresh_tab_bridges()
 
     def _switch_to_active_chat_tab(self):
@@ -3663,6 +4614,8 @@ class MammouthControlCenter(ctk.CTk):
             self._switch_to_gemini_tab()
         elif active_key == AGENT_HUB_TAB_KEY and "agent_hub_frame" in self.__dict__:
             self._switch_to_agent_hub_tab()
+        elif active_key in self._BUILTIN_WEB_APPS:
+            self._switch_to_chat_tab(active_key)
         else:
             self._switch_to_mammouth_tab()
 
@@ -3673,9 +4626,10 @@ class MammouthControlCenter(ctk.CTk):
             self._refresh_task_cards()
         elif current == "🧠 Memory Vault" and hasattr(self, "_refresh_memory_list"):
             self._refresh_memory_list()
-        if current in ("🤖 ChatGPT Web", "🟠 Claude Web", "✨ Gemini Web", "💬 Mammouth AI Web", AGENT_HUB_TAB_KEY):
+        if current in ("🤖 ChatGPT Web", "🟠 Claude Web", "✨ Gemini Web", "💬 Mammouth AI Web", AGENT_HUB_TAB_KEY, *self._BUILTIN_WEB_APPS):
             self.active_chat_tab_key = current
         self._update_agent_hub_visibility(current == AGENT_HUB_TAB_KEY)
+        self._update_builtin_web_apps(current)
         for tab_name, attr_name in (
             ("🤖 ChatGPT Web", "chatgpt_browser"),
             ("🟠 Claude Web", "claude_browser"),
@@ -3718,7 +4672,7 @@ class MammouthControlCenter(ctk.CTk):
                 elif manual:
                     self.after(0, lambda: messagebox.showinfo("Up to Date", f"Defrostr is up to date ({APP_VERSION})!", parent=self))
                 else:
-                    self._log(f"[UPDATER] Daily startup check completed: Defroster is up to date ({APP_VERSION}).")
+                    self._log(f"[UPDATER] Daily startup check completed: Defrostr is up to date ({APP_VERSION}).")
             except Exception as e:
                 if manual:
                     # Bind e now: Python deletes the except variable when the block ends
@@ -4002,9 +4956,9 @@ class MammouthControlCenter(ctk.CTk):
         curr_est = curr_p_info.get("token_estimate", 0)
         self.dash_profile_badge = ctk.CTkLabel(
             prof_row,
-            text=f"~{curr_est:,} tok" if curr_prof_id not in ("all", "custom") else ("⚠️ 16.5k tok" if curr_prof_id == "all" else "⚙️ Custom"),
+            text=f"~{curr_est:,} tok" if curr_prof_id not in ("all", "custom") else (f"~{curr_est:,} tok" if curr_est <= 7719 else f"⚠️ ~{curr_est:,} tok") if curr_prof_id == "all" else "⚙️ Custom",
             font=ctk.CTkFont(size=11, weight="bold"),
-            text_color="#10B981" if curr_prof_id != "all" else "#EF4444"
+            text_color="#10B981" if (curr_prof_id != "all" or curr_est <= 7719) else "#EF4444"
         )
         self.dash_profile_badge.pack(side="left", padx=(0, 10))
 
@@ -4939,13 +5893,28 @@ class MammouthControlCenter(ctk.CTk):
         active_browser = self._get_active_chat_browser()
         if active_browser and hasattr(active_browser, "send_chat_prompt"):
             active_browser.send_chat_prompt(prompt_text, auto_submit=True, delay_ms=350)
-            self._log(f"[CHAT] Dispatched prompt to {self._get_active_chat_tab_key()}: '{prompt_text[:50]}...'")
+            active_key = self._get_active_chat_tab_key()
+            self._log(f"[CHAT] Dispatched prompt to {active_key}: '{prompt_text[:50]}...'")
+            if self._kanban_tracking_allowed():
+                try:
+                    from modules.tasks_kanban import record_chat_task_started
+
+                    record_chat_task_started(
+                        target=active_key,
+                        prompt=prompt_text,
+                        source="prompt_catalog",
+                        status="in_progress",
+                        result_summary=f"Dispatched to {active_key}",
+                    )
+                except Exception:
+                    pass
 
     def _on_scheduler_changed(self):
         if self.__dict__.get("_is_destroyed", False):
             return
         try:
             self.after(0, self._refresh_task_cards)
+            self._on_kanban_changed()
         except Exception:
             pass
 
@@ -5010,9 +5979,12 @@ class MammouthControlCenter(ctk.CTk):
         """Shared UI-thread dispatcher for embedded AI web chat targets."""
         prompt = task.get("prompt", "")
         name = task.get("name", "Task")
+        task_id = task.get("id")
+        target = str(task.get("target") or label)
         runs_done = task.get("runs_done", 0) + 1
         switch_tab = bool(task.get("switch_tab", 1))
         auto_submit = bool(task.get("auto_submit", 1))
+        sched_req_id = f"sched-{task_id}-{runs_done}" if task_id is not None else ""
 
         self._log(f"[TASK SCHEDULER] ⏱️ Triggering '{name}' (Run #{runs_done}) -> {label} Chat")
 
@@ -5029,6 +6001,25 @@ class MammouthControlCenter(ctk.CTk):
                     ok = browser.send_chat_prompt(prompt, auto_submit=auto_submit, delay_ms=450 if switch_tab else 50)
                     if not ok:
                         self._log(f"[TASK WARNING] {label} browser unavailable for '{name}'.")
+                    if self._kanban_tracking_allowed():
+                        try:
+                            from modules.tasks_kanban import record_chat_task_started
+
+                            record_chat_task_started(
+                                target=target,
+                                prompt=prompt,
+                                source="scheduler",
+                                request_id=sched_req_id,
+                                status=("in_progress" if auto_submit else "todo") if ok else "blocked",
+                                title=name,
+                                result_summary=(
+                                    f"Scheduler Run #{runs_done} dispatched to {label}"
+                                    if ok
+                                    else f"{label} browser unavailable"
+                                ),
+                            )
+                        except Exception:
+                            pass
                 else:
                     self._log(f"[TASK WARNING] {label} browser unavailable for '{name}'.")
             except Exception as ex:
@@ -5062,7 +6053,7 @@ class MammouthControlCenter(ctk.CTk):
             self._log(f"[TASK WARNING] Agent Hub is disabled; '{name}' was not dispatched.")
             return "Error: Agent Hub is disabled in Settings."
         agent = get_agent(hub_cfg, agent_id) if agent_id else self._get_agent_hub_current_agent()
-        if agent is None:
+        if agent is None or agent["type"] != "agent":
             msg = f"Agent Hub agent '{agent_id}' is not configured." if agent_id else "No Agent Hub agent is configured."
             self._log(f"[TASK WARNING] {msg} '{name}' was not dispatched.")
             return f"Error: {msg}"
@@ -5083,7 +6074,23 @@ class MammouthControlCenter(ctk.CTk):
         prompt = task.get("prompt", "")
         name = task.get("name", "Task")
         runs_done = task.get("runs_done", 0) + 1
+        sched_req_id = f"sched-{task_id}-{runs_done}" if task_id is not None else ""
         self._log(f"[TASK SCHEDULER] 💻 Triggering '{name}' (Run #{runs_done}) -> Mammouth Code CLI")
+        if self._kanban_tracking_allowed():
+            try:
+                from modules.tasks_kanban import record_chat_task_started
+
+                record_chat_task_started(
+                    target="mammouth_code",
+                    prompt=prompt,
+                    source="scheduler",
+                    request_id=sched_req_id,
+                    status="in_progress",
+                    title=name,
+                    result_summary=f"Running Mammouth Code CLI (Run #{runs_done})…",
+                )
+            except Exception:
+                pass
 
         def _run():
             t0 = time.perf_counter()
@@ -5096,11 +6103,42 @@ class MammouthControlCenter(ctk.CTk):
                 self._log(f"[TASK SCHEDULER] Mammouth Code Run #{runs_done} finished: {status_str}")
                 if task_id is not None:
                     scheduler_update_run_result(task_id, runs_done, "success" if ok else "error", 0 if ok else -1, status_str, duration_ms=dur)
+                if self._kanban_tracking_allowed():
+                    try:
+                        from modules.tasks_kanban import record_chat_task_finished
+
+                        record_chat_task_finished(
+                            request_id=sched_req_id,
+                            status="done" if ok else "blocked",
+                            target="mammouth_code",
+                            prompt=prompt,
+                            answer_text=str(res.get("output") or status_str) if ok else "",
+                            error_text="" if ok else status_str,
+                            source="scheduler",
+                            title=name,
+                        )
+                    except Exception:
+                        pass
             except Exception as e:
                 dur = round((time.perf_counter() - t0) * 1000)
                 self._log(f"[TASK WARNING] Mammouth Code trigger error: {e}")
                 if task_id is not None:
                     scheduler_update_run_result(task_id, runs_done, "error", -1, f"Error: {e}", duration_ms=dur)
+                if self._kanban_tracking_allowed():
+                    try:
+                        from modules.tasks_kanban import record_chat_task_finished
+
+                        record_chat_task_finished(
+                            request_id=sched_req_id,
+                            status="blocked",
+                            target="mammouth_code",
+                            prompt=prompt,
+                            error_text=f"Error: {e}",
+                            source="scheduler",
+                            title=name,
+                        )
+                    except Exception:
+                        pass
 
         # Runs up to 180s: never block the Tk scheduler tick with it
         threading.Thread(target=_run, daemon=True, name=f"SchedMammouthCode-{task_id}").start()
@@ -5112,12 +6150,29 @@ class MammouthControlCenter(ctk.CTk):
         prompt = task.get("prompt", "")
         name = task.get("name", "Task")
         runs_done = task.get("runs_done", 0) + 1
+        sched_req_id = f"sched-{task_id}-{runs_done}" if task_id is not None else ""
         self._log(f"[TASK SCHEDULER] ⚡ Triggering '{name}' (Run #{runs_done}) -> PowerShell")
 
         cfg = load_config()
         if not cfg.get("modules", {}).get("shell_processes", {}).get("enabled", False):
             self._log(f"[TASK SCHEDULER] PowerShell task '{name}' skipped: module 'shell_processes' is disabled.")
             return "Error: shell_processes module disabled"
+
+        if self._kanban_tracking_allowed():
+            try:
+                from modules.tasks_kanban import record_chat_task_started
+
+                record_chat_task_started(
+                    target="powershell",
+                    prompt=prompt,
+                    source="scheduler",
+                    request_id=sched_req_id,
+                    status="in_progress",
+                    title=name,
+                    result_summary=f"Running PowerShell (Run #{runs_done})…",
+                )
+            except Exception:
+                pass
 
         def _run():
             t0 = time.perf_counter()
@@ -5138,11 +6193,42 @@ class MammouthControlCenter(ctk.CTk):
                     run_st = "success"
                 if task_id is not None:
                     scheduler_update_run_result(task_id, runs_done, run_st, exit_code, summary, duration_ms=dur)
+                if self._kanban_tracking_allowed():
+                    try:
+                        from modules.tasks_kanban import record_chat_task_finished
+
+                        record_chat_task_finished(
+                            request_id=sched_req_id,
+                            status="done" if run_st == "success" else "blocked",
+                            target="powershell",
+                            prompt=prompt,
+                            answer_text=out or summary if run_st == "success" else "",
+                            error_text="" if run_st == "success" else summary,
+                            source="scheduler",
+                            title=name,
+                        )
+                    except Exception:
+                        pass
             except Exception as e:
                 dur = round((time.perf_counter() - t0) * 1000)
                 self._log(f"[TASK WARNING] PowerShell trigger error: {e}")
                 if task_id is not None:
                     scheduler_update_run_result(task_id, runs_done, "error", -1, f"Error: {e}", duration_ms=dur)
+                if self._kanban_tracking_allowed():
+                    try:
+                        from modules.tasks_kanban import record_chat_task_finished
+
+                        record_chat_task_finished(
+                            request_id=sched_req_id,
+                            status="blocked",
+                            target="powershell",
+                            prompt=prompt,
+                            error_text=f"Error: {e}",
+                            source="scheduler",
+                            title=name,
+                        )
+                    except Exception:
+                        pass
 
         threading.Thread(target=_run, daemon=True, name=f"SchedPowerShell-{task_id}").start()
         return "Started in background"
@@ -5396,8 +6482,8 @@ class MammouthControlCenter(ctk.CTk):
                 "claude_web": ("🟠 Claude Web", ("#FFF7ED", "#2D1E18"), ("#C2410C", "#E07A5F")),
                 "gemini_web": ("✨ Gemini Web", ("#EFF6FF", "#162033"), ("#1D4ED8", "#60A5FA")),
                 "agent_web": ("🧭 Agent Hub", ("#F0FDFA", "#13302C"), ("#0F766E", "#2DD4BF")),
-                "mammouth_web": ("💬 Mammouth AI Web", ("#F2EBE1", "#2F241D"), ("#754533", "#C8A37C")),
-                "mammouth_code": ("💻 Mammouth Code", ("#EDE3D4", "#3D2B1F"), ("#9F6C45", "#B88557")),
+                "mammouth_web": ("💬 Mammouth AI Web", ("#FFF7ED", "#1F130B"), ("#EA580C", "#FB923C")),
+                "mammouth_code": ("💻 Mammouth Code", ("#FEF3C7", "#1F1809"), ("#D97706", "#FBBF24")),
                 "powershell": ("⚡ PowerShell", ("#EFF6FF", "#1E293B"), ("#2563EB", "#60A5FA")),
                 "notification": ("🔔 Notification", ("#FFFBEB", "#382D1D"), ("#D97706", "#FBBF24"))
             }
@@ -5950,7 +7036,7 @@ class MammouthControlCenter(ctk.CTk):
             http_url = url
         cfg_snippet = {
             "mcpServers": {
-                "mammouth-defroster-9000": {
+                "defrostr": {
                     "type": "http",
                     "url": http_url,
                     "headers": {
@@ -6263,6 +7349,7 @@ class MammouthControlCenter(ctk.CTk):
                 self._refresh_claude_code_status()
             except Exception:
                 pass
+        self._push_modern_state()
 
     def _toggle_dash_key_visibility(self):
         self.dash_token_visible = not getattr(self, "dash_token_visible", False)
@@ -6359,11 +7446,18 @@ class MammouthControlCenter(ctk.CTk):
         clean_msg = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', str(message))
         clean_msg = redact_secrets(clean_msg)
         timestamp = time.strftime("[%H:%M:%S]")
+        line_no_nl = f"{timestamp} {clean_msg}"
+        ring = self.__dict__.get("_cockpit_log_ring")
+        if ring is not None:
+            ring.append(line_no_nl)
+        shell = self.__dict__.get("modern_shell")
+        if shell is not None and shell.is_embedded:
+            shell.push_log(line_no_nl)
         queue_ = self.__dict__.get("_log_queue")
         if queue_ is None:
             import queue as _queue_mod
             queue_ = self.__dict__.setdefault("_log_queue", _queue_mod.SimpleQueue())
-        queue_.put(f"{timestamp} {clean_msg}\n")
+        queue_.put(f"{line_no_nl}\n")
         if threading.current_thread() is threading.main_thread():
             self._flush_log_queue()
 
@@ -6448,7 +7542,7 @@ class MammouthControlCenter(ctk.CTk):
 
         self.btn_mc_sync = ctk.CTkButton(
             btn_box,
-            text="🔗 Link Defroster MCP",
+            text="🔗 Link Defrostr MCP",
             width=180,
             height=32,
             fg_color=THEME_ACCENT,
@@ -6798,7 +7892,7 @@ class MammouthControlCenter(ctk.CTk):
 
         self.chk_claude_use_env = ctk.CTkCheckBox(
             c5_opts_row,
-            text="Use ${MAMMOUTH_DEFROSTER_TOKEN} in .mcp.json (instead of token)",
+            text="Use ${DEFROSTR_TOKEN} in .mcp.json (instead of token)",
             font=ctk.CTkFont(size=11)
         )
         self.chk_claude_use_env.pack(side="left", padx=(0, 15))
@@ -6837,12 +7931,12 @@ class MammouthControlCenter(ctk.CTk):
 
             if st.get("mcp_bridge_synced"):
                 self.lbl_mc_bridge.configure(
-                    text="MCP Bridge: 🟢 Connected (mammouth-defroster-9000 active in opencode.json)",
+                    text="MCP Bridge: 🟢 Connected (defrostr active in opencode.json)",
                     text_color=("#059669", "#10B981")
                 )
             else:
                 self.lbl_mc_bridge.configure(
-                    text="MCP Bridge: ⚪ Not synced yet (Click 'Link Defroster MCP' above)",
+                    text="MCP Bridge: ⚪ Not synced yet (Click 'Link Defrostr MCP' above)",
                     text_color=THEME_TEXT_MUTED
                 )
             self._refresh_claude_code_status()
@@ -7042,7 +8136,7 @@ class MammouthControlCenter(ctk.CTk):
             if res.get("warning"):
                 msg += f"⚠️ {res.get('warning')}\n\n"
             if target_cloud:
-                msg += "Tip: Commit .mcp.json to your Git repository and run 'claude --cloud' (or launch via web at claude.ai/code) to use Defroster in cloud sessions!"
+                msg += "Tip: Commit .mcp.json to your Git repository and run 'claude --cloud' (or launch via web at claude.ai/code) to use Defrostr in cloud sessions!"
             
             messagebox.showinfo("Claude Code MCP Synced", msg, parent=self)
             self._refresh_claude_code_status()
@@ -7102,8 +8196,8 @@ class MammouthControlCenter(ctk.CTk):
             f"Copied MCP Endpoint URL to clipboard:\n\n{url}{warn}\n\n"
             "In Claude (claude.ai):\n"
             "1. Open Settings -> Connectors -> Add custom connector\n"
-            "2. Paste this URL (leave OAuth Client ID & Secret blank — Defroster uses automatic DCR + PKCE S256)\n"
-            "3. Click Connect — when Defroster's OAuth screen opens, paste your Bearer API Key (from the Dashboard) and click Allow Access.",
+            "2. Paste this URL (leave OAuth Client ID & Secret blank — Defrostr uses automatic DCR + PKCE S256)\n"
+            "3. Click Connect — when Defrostr's OAuth screen opens, paste your Bearer API Key (from the Dashboard) and click Allow Access.",
             parent=self
         )
 
@@ -7119,7 +8213,7 @@ class MammouthControlCenter(ctk.CTk):
             "In ChatGPT (chatgpt.com):\n"
             "1. Open Settings -> Apps & Connectors -> Advanced settings -> Enable Developer mode\n"
             "2. Click Create / Add MCP Connector and paste this URL\n"
-            "3. Choose OAuth authentication — when Defroster's OAuth screen opens, paste your Bearer API Key (from the Dashboard) and click Allow Access.",
+            "3. Choose OAuth authentication — when Defrostr's OAuth screen opens, paste your Bearer API Key (from the Dashboard) and click Allow Access.",
             parent=self
         )
 
@@ -7184,12 +8278,12 @@ class MammouthControlCenter(ctk.CTk):
 
         title_box = ctk.CTkFrame(top_bar, fg_color="transparent")
         title_box.pack(side="left", fill="x", expand=True)
-        ctk.CTkLabel(title_box, text="⚡ Modular Defroster Capabilities", font=ctk.CTkFont(size=17, weight="bold"), text_color=THEME_TEXT_PRIMARY).pack(anchor="w")
-        ctk.CTkLabel(title_box, text="Toggle individual tools dynamically exposed to Mammouth AI / connected models", font=ctk.CTkFont(size=12), text_color=("#475569", "#9CA3AF"), wraplength=480, justify="left").pack(anchor="w")
+        ctk.CTkLabel(title_box, text="⚡ Modular Defrostr Capabilities", font=ctk.CTkFont(size=17, weight="bold"), text_color=THEME_TEXT_PRIMARY).pack(anchor="w")
+        ctk.CTkLabel(title_box, text="Toggle individual tools dynamically exposed to connected AI models", font=ctk.CTkFont(size=12), text_color=("#475569", "#9CA3AF"), wraplength=480, justify="left").pack(anchor="w")
 
         btn_enable_safe = ctk.CTkButton(
             btn_box,
-            text="🛡️ Mammouth Chat Safe",
+            text="🛡️ Web Chat Safe",
             width=165,
             height=32,
             fg_color=THEME_BTN_SEC_BG,
@@ -7332,6 +8426,7 @@ class MammouthControlCenter(ctk.CTk):
             "workspace_memory": _fmt_cnt("workspace_memory", "Local RAG"),
             "smart_clipboard": _fmt_cnt("smart_clipboard", "AI Bridge"),
             "tab_control": _fmt_cnt("tab_control", "Opt-in"),
+            "unreal_viewport": _fmt_cnt("unreal_viewport", "UE Editor"),
         }
 
         for key, mod in modules.items():
@@ -7748,9 +8843,9 @@ class MammouthControlCenter(ctk.CTk):
                 color = "#10B981"
                 subtext = f"Fits Mammouth AI Chat (~{est:,} / 7,719 limit)"
             else:
-                badge_text = f"⚠️ ~{est:,} tokens (48 max tools)"
+                badge_text = f"⚠️ ~{est:,} tokens (49 max tools)"
                 color = "#F59E0B"
-                subtext = "~7,380 default / ~9,160 all 17 modules (7,719 Chat limit)"
+                subtext = f"Above the Mammouth AI Chat limit (~{est:,} / 7,719); try tool_listing 'lazy'"
         elif prof_id == "custom":
             badge_text = "⚙️ Custom Selection"
             color = "#10B981"
@@ -8196,7 +9291,7 @@ class MammouthControlCenter(ctk.CTk):
         btn_gen_tok.pack(side="left")
 
         f_qtok = ctk.CTkFrame(auth_group, fg_color="transparent")
-        f_qtok.pack(fill="x", padx=15, pady=(4, 15))
+        f_qtok.pack(fill="x", padx=15, pady=(4, 6))
         self.var_allow_query_token = ctk.BooleanVar(value=bool(self.config_data.get("server", {}).get("allow_query_token", False)))
         ctk.CTkSwitch(
             f_qtok,
@@ -8206,6 +9301,40 @@ class MammouthControlCenter(ctk.CTk):
             text_color=THEME_TEXT_PRIMARY,
             progress_color="#F59E0B"
         ).pack(side="left")
+
+        f_oauth_hosts = ctk.CTkFrame(auth_group, fg_color="transparent")
+        f_oauth_hosts.pack(fill="x", padx=15, pady=(4, 4))
+        ctk.CTkLabel(
+            f_oauth_hosts,
+            text="Extra OAuth Redirect Hosts:",
+            width=185,
+            anchor="w",
+            font=ctk.CTkFont(weight="bold"),
+            text_color=THEME_TEXT_PRIMARY,
+        ).pack(side="left")
+        self.entry_extra_oauth_hosts = ctk.CTkEntry(
+            f_oauth_hosts,
+            width=420,
+            placeholder_text="e.g. chat.custom.ai, app.example.com",
+            fg_color=THEME_INPUT_BG,
+            border_color=THEME_CARD_BORDER,
+            text_color=THEME_TEXT_PRIMARY,
+        )
+        valid_extra_hosts, _ = normalize_extra_oauth_redirect_hosts(
+            self.config_data.get("server", {}).get("extra_oauth_redirect_hosts", [])
+        )
+        if valid_extra_hosts:
+            self.entry_extra_oauth_hosts.insert(0, ", ".join(valid_extra_hosts))
+        self.entry_extra_oauth_hosts.pack(side="left", fill="x", expand=True)
+
+        ctk.CTkLabel(
+            auth_group,
+            text="Comma-separated exact HTTPS hostnames (no * wildcards, schemes, ports, or paths). Built-in: Mammouth, ChatGPT, Claude, Gemini, Qwen, Mistral, Grok, HuggingChat, localhost.",
+            font=ctk.CTkFont(size=11),
+            text_color=THEME_TEXT_MUTED,
+            wraplength=680,
+            justify="left",
+        ).pack(anchor="w", padx=15, pady=(0, 14))
 
         # 2. Workspace & Secret-File Shield Group
         ws_group = ctk.CTkFrame(scroll, fg_color=THEME_CARD_BG, border_width=1, border_color=THEME_CARD_BORDER, corner_radius=10)
@@ -8658,13 +9787,11 @@ class MammouthControlCenter(ctk.CTk):
         self.var_show_claude_tab = ctk.BooleanVar(value=bool(self.config_data.get("claude_browser", {}).get("enabled", True)))
         self.var_show_gemini_tab = ctk.BooleanVar(value=bool(self.config_data.get("gemini_browser", {}).get("enabled", True)))
         self.var_show_mammouth_tab = ctk.BooleanVar(value=bool(self.config_data.get("embedded_browser", {}).get("mammouth_enabled", True)))
-        self.var_show_agent_hub_tab = ctk.BooleanVar(value=bool((self.config_data.get("agent_hub") or {}).get("enabled", False)))
         for p_label, p_var, p_color in (
             ("🤖 ChatGPT", self.var_show_chatgpt_tab, "#10B981"),
             ("🟠 Claude", self.var_show_claude_tab, "#E07A5F"),
             ("✨ Gemini", self.var_show_gemini_tab, "#3B82F6"),
-            ("💬 Mammouth AI", self.var_show_mammouth_tab, "#B88557"),
-            ("🧭 Agent Hub", self.var_show_agent_hub_tab, "#14B8A6"),
+            ("💬 Mammouth AI", self.var_show_mammouth_tab, "#FB923C"),
         ):
             ctk.CTkSwitch(
                 f_br_vis,
@@ -9084,6 +10211,24 @@ class MammouthControlCenter(ctk.CTk):
             srv["api_token"] = raw_tok
         if hasattr(self, "var_allow_query_token"):
             srv["allow_query_token"] = self.var_allow_query_token.get()
+        self._invalid_oauth_hosts_warning = []
+        if hasattr(self, "entry_extra_oauth_hosts"):
+            valid_hosts, invalid_hosts = normalize_extra_oauth_redirect_hosts(self.entry_extra_oauth_hosts.get())
+            srv["extra_oauth_redirect_hosts"] = valid_hosts
+            self._invalid_oauth_hosts_warning = invalid_hosts
+            canonical_hosts = ", ".join(valid_hosts)
+            try:
+                if hasattr(self.entry_extra_oauth_hosts, "delete") and hasattr(self.entry_extra_oauth_hosts, "insert"):
+                    self.entry_extra_oauth_hosts.delete(0, "end")
+                    if canonical_hosts:
+                        self.entry_extra_oauth_hosts.insert(0, canonical_hosts)
+            except Exception:
+                pass
+            if invalid_hosts:
+                self._log(
+                    "[SECURITY WARNING] Rejected invalid Extra OAuth Redirect Hosts "
+                    f"(exact HTTPS DNS hostnames only): {', '.join(invalid_hosts)}"
+                )
         if hasattr(self, "var_admin_shell"):
             srv["allow_admin_shell"] = self.var_admin_shell.get()
         if hasattr(self, "var_shell_downloads"):
@@ -9110,10 +10255,20 @@ class MammouthControlCenter(ctk.CTk):
         if hasattr(self, "_update_workspace_button_labels"):
             self._update_workspace_button_labels()
         self._log("[SECURITY] Security & sandboxing policy saved to config.json.")
+        invalid_hosts = getattr(self, "_invalid_oauth_hosts_warning", [])
+        if invalid_hosts:
+            messagebox.showwarning(
+                "Invalid OAuth Redirect Hosts Ignored",
+                "Security settings were saved, but invalid Extra OAuth Redirect Host entries were removed "
+                "(only exact HTTPS DNS hostnames without wildcards, schemes, ports, or paths are allowed):\n\n"
+                + ", ".join(invalid_hosts),
+                parent=self
+            )
+            return
         if self.is_server_running:
             messagebox.showinfo(
                 "Security Saved",
-                "Security settings saved!\n\nNote: Authentication, TLS, or token changes apply after restarting the server.",
+                "Security settings saved!\n\nNote: Authentication, TLS, token, or CORS changes apply after restarting the server (OAuth redirect validation updates immediately).",
                 parent=self
             )
         else:
@@ -9234,6 +10389,7 @@ class MammouthControlCenter(ctk.CTk):
             self.config_data.setdefault("browser_agent", {})["headless"] = self.var_browser_agent_headless.get()
 
         if hasattr(self, "_apply_provider_tab_visibility"):
+            self._refresh_agent_hub_selector()
             self._apply_provider_tab_visibility()
         save_config(self.config_data)
         self.dash_mode_menu.set(self.opt_tunnel_mode.get())
@@ -9311,10 +10467,10 @@ class MammouthControlCenter(ctk.CTk):
             err_msg = f"Port {port} is already in use by another application{owner_info}!"
             self._log(f"[PORT CONFLICT] {err_msg}")
             
-            if blocking_pid and "mammouth" in owner_info.lower() and blocking_pid != os.getpid():
+            if blocking_pid and ("defrostr" in owner_info.lower() or "mammouth" in owner_info.lower()) and blocking_pid != os.getpid():
                 ask_kill = messagebox.askyesno(
                     "Port In Use",
-                    f"Port {port} is currently occupied by a previous Defroster instance{owner_info}.\n\nWould you like to terminate the previous instance and free the port?",
+                    f"Port {port} is currently occupied by a previous Defrostr instance{owner_info}.\n\nWould you like to terminate the previous instance and free the port?",
                     parent=self
                 )
                 if ask_kill:
@@ -9397,6 +10553,7 @@ class MammouthControlCenter(ctk.CTk):
             self.btn_toggle_server.configure(text="⏹ STOP SERVER", fg_color="#EF4444", hover_color="#DC2626")
             self._refresh_all_endpoint_labels()
             self._log(f"Server is LIVE! Active Endpoint: {self._calculate_active_endpoint_url()}")
+            self._push_modern_state()
             if time.time() < float(self.__dict__.get("_startup_view_lock_until", 0.0) or 0.0):
                 # The configured startup tab (e.g. Agent Hub) wins over the auto-open of the first server start
                 self._startup_view_lock_until = 0.0
@@ -9556,8 +10713,11 @@ class MammouthControlCenter(ctk.CTk):
             save_active_tunnel_info(None, "")
         except Exception:
             pass
-        configured_funnel = self.config_data.get("server", {}).get("tunnel_mode") == "Tailscale Funnel"
-        if funnel_was_active or configured_funnel:
+        auto_tunnel_managed = (
+            bool(self.config_data.get("server", {}).get("auto_tunnel", False))
+            and self.config_data.get("server", {}).get("tunnel_mode") == "Tailscale Funnel"
+        )
+        if funnel_was_active or auto_tunnel_managed:
             self._enqueue_funnel_op(self._disable_tailscale_funnel)
 
     def _start_cloudflare_tunnel(self, port: int):
@@ -9727,6 +10887,7 @@ class MammouthControlCenter(ctk.CTk):
         self.status_badge.configure(text="● Server Stopped", text_color="#EF4444")
         self.btn_toggle_server.configure(text="▶ START SERVER", fg_color=("#059669", "#10B981"), hover_color=("#047857", "#059669"))
         self._log("Server shutdown complete.")
+        self._push_modern_state()
 
     def _pump_bg_after_queue(self):
         """Drain UI callbacks queued from background threads safely on the Tkinter main thread."""
@@ -9873,6 +11034,21 @@ class MammouthControlCenter(ctk.CTk):
                 scheduler.stop_background_loop()
             except Exception:
                 pass
+        if self.__dict__.get("_kanban_listener_registered", False):
+            try:
+                from modules.tasks_kanban import unregister_listener as unregister_kanban_listener
+
+                unregister_kanban_listener(self._on_kanban_changed)
+            except Exception:
+                pass
+        host = self.__dict__.get("_tab_host")
+        if host is not None:
+            try:
+                hub = get_tab_control_hub()
+                hub.set_task_observer(None)
+                hub.detach_host(host)
+            except Exception:
+                pass
         try:
             self.cancel_scheduled_afters()
         except Exception:
@@ -9899,7 +11075,9 @@ class MammouthControlCenter(ctk.CTk):
         host = self.__dict__.get("_tab_host")
         if host is not None:
             try:
-                get_tab_control_hub().detach_host(host)
+                hub = get_tab_control_hub()
+                hub.set_task_observer(None)
+                hub.detach_host(host)
             except Exception:
                 pass
         try:
@@ -9925,9 +11103,13 @@ class MammouthControlCenter(ctk.CTk):
                 pass
 
 
+# Backward-compatibility alias for older tests and callers
+MammouthControlCenter = DefrostrControlCenter
+
+
 def main():
     try:
-        app = MammouthControlCenter()
+        app = DefrostrControlCenter()
         app.mainloop()
     except Exception as e:
         import traceback

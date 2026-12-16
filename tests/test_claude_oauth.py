@@ -325,7 +325,7 @@ class TestClaudeOAuthIntegration(unittest.TestCase):
             self.assertEqual(start_msg["status"], 401)
             headers = dict(start_msg["headers"])
             www_auth = headers.get(b"www-authenticate", b"").decode("latin1")
-            self.assertIn("realm=\"MammouthDefroster9000\"", www_auth)
+            self.assertIn('realm="Defrostr"', www_auth)
             self.assertIn("resource_metadata=\"https://tunnel.ts.net/.well-known/oauth-protected-resource/mcp\"", www_auth)
 
             # Check root path WWW-Authenticate points to root metadata
@@ -403,7 +403,7 @@ class TestClaudeOAuthIntegration(unittest.TestCase):
 
             ws_mcp = ws_dir / ".mcp.json"
             data = json.loads(ws_mcp.read_text(encoding="utf-8"))
-            entry = data["mcpServers"]["mammouth-defroster-9000"]
+            entry = data["mcpServers"]["defrostr"]
             self.assertEqual(entry["url"], "https://tunnel.example.com/mcp")
             self.assertNotIn("headers", entry)
 

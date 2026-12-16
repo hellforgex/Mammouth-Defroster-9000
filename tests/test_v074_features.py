@@ -151,7 +151,10 @@ class TestV074FeaturesAndFixes(unittest.TestCase):
                 self.input_schema = {"type": "object", "properties": {}}
 
         tool = MockTool(name="browser_navigate", description="Open a URL in browser.")
-        server._sanitize_mcp_tool_schema(tool)
+        # v0.9.6: the keyword suffix is only part of the legacy 'full' listing; compact listings keep it for catalog search
+        full_cfg = {"server": {"tool_listing": "full"}}
+        with patch("server.load_config", return_value=full_cfg):
+            server._sanitize_mcp_tool_schema(tool)
 
         self.assertIn("[Keywords/Mots-clés:", tool.description)
         self.assertIn("Browser-Automatisierung", tool.description)
@@ -159,8 +162,18 @@ class TestV074FeaturesAndFixes(unittest.TestCase):
 
         first_desc = tool.description
         # Call second time
-        server._sanitize_mcp_tool_schema(tool)
+        with patch("server.load_config", return_value=full_cfg):
+            server._sanitize_mcp_tool_schema(tool)
         self.assertEqual(tool.description, first_desc, "Keyword enrichment must be idempotent and never duplicate tags")
+
+        # Compact listing (default): no keyword suffix in the advertised description
+        compact_tool = MockTool(name="browser_navigate", description="Open a URL in browser.")
+        with patch("server.load_config", return_value={"server": {"tool_listing": "compact"}}):
+            server._sanitize_mcp_tool_schema(compact_tool)
+        self.assertNotIn("Keywords", compact_tool.description)
+        # ...while the catalog search still finds the tool through its German/French keywords
+        res = server.defroster_catalog(search="naviguer")
+        self.assertTrue(any(t["name"] == "browser_navigate" for c in res["categories"].values() for t in c["tools"]))
 
     def test_defroster_catalog_switch_profile_execution(self):
         """Test defroster_catalog tool executes profile switch cleanly."""
@@ -333,14 +346,13 @@ class TestV074FeaturesAndFixes(unittest.TestCase):
         self.assertIn("hint", overview)
         self.assertIn("files", overview["categories"])
         
-        # Tools in overview should only contain 'name' to keep token count compact
-        first_tool = overview["categories"]["files"]["tools"][0]
-        self.assertIn("name", first_tool)
-        self.assertNotIn("desc", first_tool)
-        
-        # Verify overview size is strictly token-budget safe (< 1,200 tokens / < 4,800 chars)
-        overview_dump = json.dumps(overview)
-        self.assertLess(len(overview_dump), 5500, f"Overview size {len(overview_dump)} chars is too large!")
+        # v0.9.6: the overview is one line of tool names per category (no per-tool dicts or descriptions)
+        self.assertIsInstance(overview["categories"]["files"], str)
+        self.assertIn("file_read", overview["categories"]["files"])
+
+        # Verify overview size is strictly token-budget safe (v0.9.6 budget: 1,500 bytes on the wire)
+        overview_dump = json.dumps(overview, separators=(",", ":"))
+        self.assertLess(len(overview_dump), 1600, f"Overview size {len(overview_dump)} chars is too large!")
 
         # 2. Specific category drilldown returns full tool descriptions
         files_cat = server.defroster_catalog(category="files")
@@ -348,7 +360,8 @@ class TestV074FeaturesAndFixes(unittest.TestCase):
         files_first_tool = files_cat["categories"]["files"]["tools"][0]
         self.assertIn("name", files_first_tool)
         self.assertIn("desc", files_first_tool)
-        self.assertIn("description", files_cat["categories"]["files"])
+        # v0.9.6: the category blurb is part of detailed=True only (tool names + short descriptions are enough here)
+        self.assertNotIn("description", files_cat["categories"]["files"])
 
         # 3. Search filter returns full tool descriptions for matches
         search_res = server.defroster_catalog(search="navigate")
@@ -361,6 +374,7 @@ class TestV074FeaturesAndFixes(unittest.TestCase):
         det_first_tool = detailed_res["categories"]["files"]["tools"][0]
         self.assertIn("name", det_first_tool)
         self.assertIn("desc", det_first_tool)
+        self.assertIn("description", detailed_res["categories"]["files"])
 
 
 

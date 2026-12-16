@@ -115,7 +115,7 @@ class TestAutoUpdater(unittest.TestCase):
                 # Verify safe update extraction logic that excludes user data
                 self.assertIn("config.json", content)
                 self.assertIn("oauth.db", content)
-                self.assertIn("MammouthDefroster9000.exe", content)
+                self.assertIn("Defrostr.exe", content)
                 # Verify disk space cleanup
                 self.assertIn("Cleaning up temporary update files", content)
                 self.assertIn("rmdir /s /q", content)
@@ -305,6 +305,7 @@ class TestInstallerPowerShellSyntax(unittest.TestCase):
         content = Path(ps1_path).read_text(encoding="utf-8")
         self.assertIn("Remove-Item $TempZip", content)
         self.assertIn("MDefInst_*", content)
+        self.assertIn("Defrostr*", content)
         self.assertIn("MammouthDefroster9000*", content)
 
 

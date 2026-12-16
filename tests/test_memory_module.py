@@ -127,7 +127,7 @@ class TestMemoryModule(unittest.TestCase):
             conn.commit()
             conn.close()
 
-            new_version = fake_root_path / "MammouthDefroster9000-v0.6.0"
+            new_version = fake_root_path / "Defrostr-v0.9.7"
             new_version.mkdir()
             target_db = new_version / "memory.db"
 

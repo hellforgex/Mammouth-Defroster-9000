@@ -1,7 +1,7 @@
 """
-Mammouth Defroster 9000 - Playwright Browser Automation Agent Module
+Defrostr - Playwright Browser Automation Agent Module
 Provides native, high-reliability browser automation (Microsoft Edge / Chrome)
-controllable via FastMCP tools for Mammouth AI and the Cockpit GUI.
+controllable via FastMCP tools for AI assistants and the Cockpit GUI.
 Uses a thread-isolated worker pattern to ensure full thread safety across GUI and ASGI event loops.
 """
 
@@ -475,7 +475,7 @@ class _BrowserWorker:
                 self.config.update(config_override)
             if self.thread and self.thread.is_alive():
                 return
-            self.thread = threading.Thread(target=self._worker_loop, name="MammouthBrowserWorker", daemon=True)
+            self.thread = threading.Thread(target=self._worker_loop, name="DefrostrBrowserWorker", daemon=True)
             self.thread.start()
 
     def call(self, cmd: str, timeout: float = _CALL_TIMEOUT_S, **kwargs) -> Any:

@@ -31,10 +31,13 @@ def _auto_migrate_legacy_db():
         if not parent_dir.exists():
             return
         candidates = []
-        for sibling in sorted(parent_dir.glob("MammouthDefroster9000-v*"), reverse=True):
-            cand = sibling / "memory.db"
-            if cand.exists() and cand != DB_PATH and cand.stat().st_size > 0:
-                candidates.append(cand)
+        seen_cands: set[Path] = set()
+        for pattern in ("Defrostr-v*", "MammouthDefroster9000-v*"):
+            for sibling in sorted(parent_dir.glob(pattern), reverse=True):
+                cand = sibling / "memory.db"
+                if cand.exists() and cand != DB_PATH and cand not in seen_cands and cand.stat().st_size > 0:
+                    seen_cands.add(cand)
+                    candidates.append(cand)
         src_cand = parent_dir / "src" / "memory.db"
         if src_cand.exists() and src_cand != DB_PATH and src_cand.stat().st_size > 0:
             candidates.append(src_cand)

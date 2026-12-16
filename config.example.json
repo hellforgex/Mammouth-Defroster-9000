@@ -24,6 +24,7 @@
     "ngrok_custom_url": "",
     "custom_public_url": "",
     "appearance_mode": "Dark",
+    "modern_ui": true,
     "enforce_workspace_sandbox": true,
     "protect_secret_files": true,
     "expose_tool_annotations": false,
@@ -50,19 +51,30 @@
       "https://oauth-redirect-sandbox.googleusercontent.com",
       "https://oauth-redirect-test.googleusercontent.com",
       "https://vertexaisearch.cloud.google.com",
+      "https://chat.qwen.ai",
+      "https://qwen.ai",
+      "https://chat.mistral.ai",
+      "https://grok.com",
+      "https://huggingface.co",
       "http://localhost",
       "http://127.0.0.1",
       "http://localhost:3000",
       "http://localhost:8742"
     ],
-    "tool_profile": "mammouth_safe"
+    "extra_oauth_redirect_hosts": [],
+    "tool_profile": "mammouth_safe",
+    "tool_allowlist": null,
+    "max_result_chars": 20000,
+    "structured_content": false,
+    "tool_listing": "compact"
   },
   "modules": {
     "memory": {
       "enabled": true
     },
     "tasks_kanban": {
-      "enabled": true
+      "enabled": true,
+      "auto_track_chat_tasks": true
     },
     "task_scheduler": {
       "enabled": true

@@ -56,11 +56,14 @@ def get_mammouth_executable() -> str | None:
     return None
 
 
-DEFROSTER_TOKEN_ENV = "MAMMOUTH_DEFROSTER_TOKEN"
+DEFROSTER_TOKEN_ENV = "DEFROSTR_TOKEN"
+LEGACY_DEFROSTER_TOKEN_ENV = "MAMMOUTH_DEFROSTER_TOKEN"
+SERVER_NAME = "defrostr"
+LEGACY_SERVER_NAMES = ("mammouth-defroster-9000", "MammouthDefroster9000")
 
 
 def _build_child_env(api_key: str) -> dict[str, str]:
-    """Environment for Mammouth Code child processes: API key + Defroster token (for {env:} refs)."""
+    """Environment for Mammouth Code child processes: API key + Defrostr token (for {env:} refs)."""
     child_env = os.environ.copy()
     if api_key:
         child_env["MAMMOUTH_API_KEY"] = api_key
@@ -69,6 +72,7 @@ def _build_child_env(api_key: str) -> dict[str, str]:
         token = load_config().get("server", {}).get("api_token", "")
         if token:
             child_env[DEFROSTER_TOKEN_ENV] = token
+            child_env[LEGACY_DEFROSTER_TOKEN_ENV] = token
     except Exception:
         pass
     return child_env
@@ -108,7 +112,7 @@ def _strip_jsonc(text: str) -> str:
 
 
 def _merge_opencode_mcp_entry(config_file: Path, entry: dict[str, Any]) -> None:
-    """Merge the Defroster MCP entry into an opencode config without ever losing the user's settings.
+    """Merge the Defrostr MCP entry into an opencode config without ever losing the user's settings.
 
     Unparseable files are left untouched (raises instead of overwriting with an almost empty file),
     a .bak copy is kept, and the write is atomic.
@@ -131,7 +135,9 @@ def _merge_opencode_mcp_entry(config_file: Path, entry: dict[str, Any]) -> None:
     config_data.setdefault("$schema", "https://opencode.ai/config.json")
     if not isinstance(config_data.get("mcp"), dict):
         config_data["mcp"] = {}
-    config_data["mcp"]["mammouth-defroster-9000"] = entry
+    for legacy_name in LEGACY_SERVER_NAMES:
+        config_data["mcp"].pop(legacy_name, None)
+    config_data["mcp"][SERVER_NAME] = entry
 
     if original_text is not None:
         try:
@@ -203,7 +209,8 @@ def get_mammouth_code_status() -> dict[str, Any]:
         try:
             with open(DEFAULT_OPENCODE_CONFIG_FILE, encoding="utf-8") as f:
                 data = json.load(f)
-                if "mammouth-defroster-9000" in data.get("mcp", {}):
+                mcp_entries = data.get("mcp", {})
+                if SERVER_NAME in mcp_entries or any(k in mcp_entries for k in LEGACY_SERVER_NAMES):
                     mcp_synced = True
         except Exception:
             pass
@@ -557,7 +564,7 @@ def sync_opencode_mcp_config(
     server_url: str | None = None,
     api_token: str | None = None
 ) -> dict[str, Any]:
-    """Write/merge Mammouth Defroster 9000 MCP server entry into opencode.json configurations."""
+    """Write/merge Defrostr MCP server entry into opencode.json configurations."""
     # Determine server URL and API Token
     try:
         from config import load_config

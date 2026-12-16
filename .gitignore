@@ -30,11 +30,15 @@ data/
 process_logs/
 stunt car racer/
 test_screen.png
+config.json.*.tmp
 
 # Build & Release Artifacts
 build/
 dist/
+.stage-*/
+Defrostr-v*/
 MammouthDefroster9000-v*/
+integrations/unreal/_build/
 *.exe
 *.zip
 *.sha256
