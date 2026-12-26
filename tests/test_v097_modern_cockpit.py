@@ -117,7 +117,7 @@ def test_qwen_desktop_and_cli_oauth_sync(tmp_path, isolated_modern_cfg, monkeypa
 def test_cockpit_bridge_state_masks_secrets_and_saves_security(tmp_path, isolated_modern_cfg, monkeypatch):
     cfg, _ = isolated_modern_cfg
     fake_app = SimpleNamespace(
-        APP_VERSION="v0.9.7",
+        APP_VERSION="v0.9.8",
         config_data=cfg,
         is_server_running=True,
         server_start_time=None,

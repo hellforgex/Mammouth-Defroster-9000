@@ -856,13 +856,23 @@ def desktop_open(target: str, arguments: str | None = None) -> dict[str, Any]:
             # Safe browser web link, permitted in Read-Only mode
             pass
         else:
+            # Handle file:// URIs, NTFS ADS suffixes, and Windows trailing dots/spaces before checks
+            norm_target = clean_target
+            if lower_target.startswith("file:"):
+                import urllib.parse as _urlparse
+                parsed_file = _urlparse.urlparse(clean_target)
+                file_path = _urlparse.unquote(parsed_file.path or "")
+                if os.name == "nt" and file_path.startswith("/") and len(file_path) >= 3 and file_path[2] == ":":
+                    file_path = file_path[1:]
+                norm_target = file_path
+            check_target = norm_target.lower().split("::", 1)[0].rstrip(" .")
             # Executables and script files are strictly blocked in Read-Only mode
             blocked_exts = (
                 ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse",
                 ".wsf", ".wsh", ".msc", ".cpl", ".com", ".scr", ".pif", ".hta",
                 ".reg", ".lnk", ".bin", ".jar", ".py"
             )
-            if any(lower_target.endswith(ext) for ext in blocked_exts):
+            if any(check_target.endswith(ext) for ext in blocked_exts):
                 raise PermissionError(
                     f"Admin shell required: Launching executables or scripts ('{clean_target}') via desktop_open is blocked in Read-Only mode. "
                     f"Enable 'server.allow_admin_shell=true' in configuration."
@@ -870,7 +880,7 @@ def desktop_open(target: str, arguments: str | None = None) -> dict[str, Any]:
 
             # For non-executable documents, enforce workspace boundary containment
             ws_root = _get_workspace_root_resolved()
-            cand = clean_target if os.path.isabs(clean_target) else os.path.join(str(BASE_DIR), clean_target)
+            cand = norm_target if os.path.isabs(norm_target) else os.path.join(str(BASE_DIR), norm_target)
             res_path = os.path.realpath(os.path.abspath(cand)).casefold()
             is_in_ws = res_path == ws_root or res_path.startswith(ws_root + os.sep) or res_path.startswith(ws_root + "/")
             if not is_in_ws:

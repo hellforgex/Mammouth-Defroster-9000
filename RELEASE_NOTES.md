@@ -2,7 +2,39 @@
 
 > **Every AI. One Local Bridge. Zero Lock-In.** — Multi-AI Desktop Cockpit & FastMCP Server for **ChatGPT**, **Claude**, **Google Gemini**, and **Mammouth.ai**  
 > **Target OS:** Windows 11 / Windows 10 (x64)  
-> **Current Version:** **v0.9.7**
+> **Current Version:** **v0.9.9-beta**
+
+---
+
+## 🚀 What's New in v0.9.9-beta — `Defrostr v0.9.9-beta`
+
+> `v0.9.9-beta` introduces the token-lean **Hub MCP mode**, bounded core memory (`USER.md` / `MEMORY.md`) & shared `SKILL.md` skills, atomic taskboard lifecycle tracking, Workspace status board / ComfyUI auto-discovery / tab auto-reconnect, Windows PE version metadata, and security audit fixes (M1, M2, M4, L2, L5, L8, S2, S3).
+
+| Area | What changed for you |
+| :--- | :--- |
+| 🧩 **Hub MCP Mode** | New `server.tool_listing: "hub"` mode exposes `task_board`, `knowledge_hub`, `defroster_catalog`, `defroster_execute_tool`, and optional `powershell_exec` (`server.hub_include_shell`), sharply lowering initial MCP tool-list size while keeping enabled tools callable via `defroster_execute_tool`. |
+| 🧠 **Bounded Core Memory & Skills** | Persistent `data/memory/USER.md` (`1,375` chars) and `MEMORY.md` (`2,200` chars) fail closed without silently truncating, paired with a progressive-disclosure `data/skills/<slug>/SKILL.md` library (`modules/skills_store.py`) exposed via `knowledge_hub`. |
+| 📋 **Atomic Taskboard & Workspace Board** | Added `task_claim`, `task_complete`, `task_block`, and `task_brief` with heartbeat tracking, Workspace status classification (`working` / `queued` / `blocked` / `failed` / `done`), pixel status figures, done-card pagination, and `workspace_ui.done_retention_days` (default `30`). |
+| 🔄 **Auto-Reconnect & Inline Approvals** | Automatic tab recovery, stale-fence reconciliation, startup tab restore, persisted `server.public_mcp_url` and `gemini_browser.devmode_app_name`, inline approval detection (EN/DE), and a 300 s checkup loop. |
+| 🎨 **ComfyUI Link** | New `modules/comfyui.py` probes `comfyui.url` (default `http://127.0.0.1:8188`) and auto-discovers nearby local hosts/ports in the Workspace panel. |
+| 🔐 **Security Audit Fixes** | **M1** loopback forwarding-header spoofing fix, **M2** server-assigned OAuth DCR `client_id`, **M4** SSRF rejection for non-global/CGNAT IPs (`100.64.0.0/10`, `0.0.0.0`), **L2** UTF-8 `_const_time_eq` comparisons, **L5** 256-bit `mc_` tokens, **L8** PowerShell single-quote escaping, **S2** `desktop_open` URI/ADS/dot normalization, **S3** `is_secret_file` ADS/dot stripping. |
+| 📦 **Build & Packaging** | `Defrostr.spec` embeds Windows PE version metadata from `pyproject.toml` and disables UPX (`upx=False`); `gui.py` adds an early boot splash; all metadata and packaging scripts align to `0.9.9-beta`. |
+| 🧪 **Tests** | Added `test_v098_comfyui.py`, `test_v098_mcp_auto_reconnect.py`, `test_v098_workspace_checkup.py`, `test_v098_workspace_status_board.py`, `test_v098_workspace_ui.py`, `test_v099_hub_and_hermes_memory.py`, and `test_v099_security_fixes.py`. |
+
+---
+
+## 🚀 What's New in v0.9.8 — `Defrostr v0.9.8`
+
+> `v0.9.8` fixes the embedded Agent Hub page bridge for LAN-hosted agent web UIs and adds **Buffy** (Freebuff web assistant) as a built-in embedded chat app.
+
+| Area | What changed for you |
+| :--- | :--- |
+| 🧭 **Agent Hub Tab Bridge** | Agent Hub agent tabs on a plain-HTTP local-network address now report ready, so `tab_send` and `tab_read` work with them. Only the exact configured origin and current document are accepted; other plain-HTTP non-loopback pages stay refused. Generic selectors also cover common self-hosted chat layouts. |
+| 💬 **Buffy Chat App** | Added **Buffy** (`https://freebuff.com/?mode=buffy`) as a built-in embedded chat app with an isolated WebView2 profile. Open it from **Chat apps** or the sidebar/rail, or address it as `buffy_web` through Chat Tab Control and the task scheduler. Sign in to Freebuff inside the tab; no Freebuff credential is stored by Defrostr. |
+| 🧭 **Agent Hub / Generic Tabs** | The tab bridge now binds to the chat panel instead of the first `<main>` element. `tab_send`, `tab_read` and response waiting work when a self-hosted agent UI puts its composer and message history outside `<main>`, including textarea composers and aria-label send buttons. |
+| 💬 **Mammouth.ai & ChatGPT Web** | Added a Mammouth bridge profile for the current textarea composer and message markup. Updated ChatGPT Web composer, send and stop selectors for the current editor and localized labels. |
+| 🎯 **Scheduler Path** | Added the same selector fallbacks to the legacy scheduled web-chat prompt sender. |
+| 🧪 **Tests** | New `tests/test_v098_features.py`; extends bridge-profile and legacy-selector coverage; version alignment checks updated. |
 
 ---
 

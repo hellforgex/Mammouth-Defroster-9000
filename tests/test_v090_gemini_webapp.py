@@ -46,16 +46,16 @@ class TestGeminiWebAppIntegrationV090(unittest.TestCase):
     """Comprehensive tests for v0.9.0 Gemini WebApp embedding, English profile, and OAuth connector support."""
 
     def test_version_alignment_v090(self):
-        """Verify version strings across gui, server, pyproject, build.bat, CHANGELOG, and README match v0.9.0."""
-        self.assertEqual(gui.APP_VERSION, "v0.9.7")
-        self.assertIn("v0.9.7", server.mcp.instructions or "")
+        """Verify version strings across gui, server, pyproject, build.bat, CHANGELOG, and README match current version."""
+        self.assertEqual(gui.APP_VERSION, "v0.9.9-beta")
+        self.assertIn("v0.9.9-beta", server.mcp.instructions or "")
 
         pyproject = (SRC_DIR / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.9.7"', pyproject)
+        self.assertIn('version = "0.9.9-beta"', pyproject)
 
         build_bat = (SRC_DIR / "build.bat").read_text(encoding="utf-8")
-        self.assertIn("Defrostr-v0.9.7-windows-x64.zip", build_bat)
-        self.assertIn("Defrostr-v0.9.7", build_bat)
+        self.assertIn("Defrostr-v0.9.9-beta-windows-x64.zip", build_bat)
+        self.assertIn("Defrostr-v0.9.9-beta", build_bat)
 
         changelog = (SRC_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertLess(changelog.index("## [0.9.1]"), changelog.index("## [0.9.0]"))
@@ -387,7 +387,7 @@ class TestGeminiWebAppIntegrationV090(unittest.TestCase):
     def test_defrostr_rebrand_and_tagline_across_server_and_tray(self):
         """Verify Defrostr rebrand across FastMCP metadata, OAuth consent UI, and Tray Manager."""
         self.assertEqual(server.mcp.name, "Defrostr")
-        self.assertIn("Defrostr (v0.9.7)", server.mcp.instructions or "")
+        self.assertIn("Defrostr (v0.9.9-beta)", server.mcp.instructions or "")
 
         client = TestClient(server.app)
         reg = client.post(
@@ -430,7 +430,7 @@ class TestGeminiWebAppIntegrationV090(unittest.TestCase):
 
         app = gui.MammouthControlCenter()
         try:
-            self.assertEqual(app.title(), "Defrostr ❄️🔥 (v0.9.7)")
+            self.assertEqual(app.title(), "Defrostr ❄️🔥 (v0.9.9-beta)")
             self.assertTrue(hasattr(app, "tab_security"))
             self.assertIn("🛡️ Security", app._nav_buttons)
             self.assertIn("⚙️ Settings", app._nav_buttons)

@@ -23,6 +23,8 @@ MAX_SUMMARY_LENGTH = 320
 MAX_CHAT_STORED_CHARS = 16384
 VALID_STATUSES = {"todo", "in_progress", "done", "blocked"}
 VALID_PRIORITIES = {"low", "medium", "high", "urgent"}
+DEFAULT_DONE_RETENTION_DAYS = 30
+DONE_RETENTION_OPTIONS = (0, 7, 14, 30)
 
 _schema_ready_paths = set()  # DB files whose schema was created in this process
 _schema_lock = threading.Lock()
@@ -98,6 +100,9 @@ def _get_db():
                         ("request_id", "TEXT DEFAULT ''"),
                         ("result_summary", "TEXT DEFAULT ''"),
                         ("artifact_path", "TEXT DEFAULT ''"),
+                        ("owner", "TEXT DEFAULT ''"),
+                        ("tool_calls", "INTEGER DEFAULT 0"),
+                        ("skills_used", "TEXT DEFAULT ''"),
                     ):
                         if col_name not in cols:
                             conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}")
@@ -123,6 +128,7 @@ def _format_target_label(target: str) -> str:
         "claude_web": "Claude",
         "gemini_web": "Gemini",
         "mammouth_web": "Mammouth",
+        "buffy_web": "Buffy",
         "agent_web": "Agent Hub",
         "powershell": "PowerShell",
         "mammouth_code": "Mammouth Code",
@@ -363,6 +369,40 @@ def task_delete(task_id: int | None = None, id: int | None = None) -> str:
     return f"Successfully deleted task {effective_id}." if deleted else f"Task {effective_id} not found."
 
 
+def discard_chat_task(request_id: str = "") -> bool:
+    """Remove an unfinished auto-created chat task card for a failed Workspace chat request."""
+    clean_req_id = str(request_id or "").strip()[:128]
+    if not clean_req_id:
+        return False
+    deleted = False
+    with closing(_get_db()) as conn:
+        with conn:
+            cursor = conn.execute(
+                "DELETE FROM tasks WHERE request_id = ? AND status IN ('todo', 'in_progress', 'blocked')",
+                (clean_req_id,),
+            )
+            deleted = cursor.rowcount > 0
+    if deleted:
+        notify_changed()
+    return deleted
+
+
+def discard_stale_chat_tasks() -> int:
+    """Remove unfinished auto-tracked chat cards left behind by a previous app process.
+
+    Only cards created by tab control (source='tab_control' with a request_id) belong to an
+    in-memory request that no longer exists after a restart; manual/MCP cards are never touched.
+    """
+    with closing(_get_db()) as conn, conn:
+        cursor = conn.execute(
+            "DELETE FROM tasks WHERE source = 'tab_control' AND request_id != '' AND status IN ('todo', 'in_progress')"
+        )
+        deleted = cursor.rowcount or 0
+    if deleted:
+        notify_changed()
+    return deleted
+
+
 def record_chat_task_started(
     target: str,
     prompt: str,
@@ -388,31 +428,65 @@ def record_chat_task_started(
     now = datetime.now().isoformat()
 
     if clean_req_id:
-        with closing(_get_db()) as conn:
+        with closing(_get_db()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 "SELECT * FROM tasks WHERE request_id = ? ORDER BY id DESC LIMIT 1",
                 (clean_req_id,),
             ).fetchone()
             if existing is not None:
-                with conn:
-                    conn.execute(
-                        """
-                        UPDATE tasks
-                        SET status = ?, target = ?, source = ?, result_summary = ?, updated_at = ?
-                        WHERE id = ?
-                        """,
-                        (
-                            clean_status,
-                            clean_target or existing["target"],
-                            clean_source,
-                            clean_summary or existing["result_summary"],
-                            now,
-                            existing["id"],
-                        ),
-                    )
+                cur_status = str(existing["status"] or "").lower().strip()
+                # Prevent late/out-of-order lifecycle events from regressing finished or active cards.
+                if cur_status == "done" and clean_status != "done":
+                    next_status = cur_status
+                    next_summary = existing["result_summary"]
+                elif clean_status == "todo" and cur_status in ("in_progress", "blocked"):
+                    next_status = cur_status
+                    next_summary = existing["result_summary"]
+                else:
+                    next_status = clean_status
+                    next_summary = clean_summary or existing["result_summary"]
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, target = ?, source = ?, result_summary = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        next_status,
+                        clean_target or existing["target"],
+                        clean_source,
+                        next_summary,
+                        now,
+                        existing["id"],
+                    ),
+                )
                 row = conn.execute("SELECT * FROM tasks WHERE id = ?", (existing["id"],)).fetchone()
-                notify_changed()
-                return dict(row)
+                updated_row = dict(row)
+            else:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO tasks (title, description, status, priority, source, target, request_id, result_summary, artifact_path, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_title,
+                        clean_prompt,
+                        clean_status,
+                        priority if str(priority or "").lower().strip() in VALID_PRIORITIES else "medium",
+                        clean_source,
+                        clean_target,
+                        clean_req_id,
+                        clean_summary,
+                        str(artifact_path or "").strip()[:512],
+                        now,
+                        now,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM tasks WHERE id = ?", (cursor.lastrowid,)).fetchone()
+                updated_row = dict(row)
+        notify_changed()
+        return updated_row
 
     return task_create(
         title=clean_title,
@@ -460,7 +534,7 @@ def record_chat_task_finished(
             base = base.split("\n\n--- Output ---\n", 1)[0].strip()
         if "\n\n--- Error ---\n" in base:
             base = base.split("\n\n--- Error ---\n", 1)[0].strip()
-        payload = clean_answer if clean_status == "done" else clean_error
+        payload = clean_answer if clean_status == "done" else (clean_error or clean_answer)
         if not payload:
             return base[:MAX_DESC_LENGTH]
         if base:
@@ -468,7 +542,8 @@ def record_chat_task_finished(
         return payload[:MAX_DESC_LENGTH]
 
     if clean_req_id:
-        with closing(_get_db()) as conn:
+        with closing(_get_db()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 "SELECT * FROM tasks WHERE request_id = ? ORDER BY id DESC LIMIT 1",
                 (clean_req_id,),
@@ -477,26 +552,49 @@ def record_chat_task_finished(
                 merged_desc = _merge_description(existing["description"] or prompt)
                 effective_target = clean_target or existing["target"]
                 effective_artifact = clean_artifact or existing["artifact_path"]
-                with conn:
-                    conn.execute(
-                        """
-                        UPDATE tasks
-                        SET status = ?, target = ?, description = ?, result_summary = ?, artifact_path = ?, updated_at = ?
-                        WHERE id = ?
-                        """,
-                        (
-                            clean_status,
-                            effective_target,
-                            merged_desc,
-                            clean_summary or existing["result_summary"],
-                            effective_artifact,
-                            now,
-                            existing["id"],
-                        ),
-                    )
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, target = ?, description = ?, result_summary = ?, artifact_path = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        clean_status,
+                        effective_target,
+                        merged_desc,
+                        clean_summary or existing["result_summary"],
+                        effective_artifact,
+                        now,
+                        existing["id"],
+                    ),
+                )
                 row = conn.execute("SELECT * FROM tasks WHERE id = ?", (existing["id"],)).fetchone()
-                notify_changed()
-                return dict(row)
+                updated_row = dict(row)
+            else:
+                clean_title = _make_chat_task_title(clean_target, prompt or outcome_raw, title)
+                cursor = conn.execute(
+                    """
+                    INSERT INTO tasks (title, description, status, priority, source, target, request_id, result_summary, artifact_path, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_title,
+                        _merge_description(prompt),
+                        clean_status,
+                        "medium",
+                        clean_source,
+                        clean_target,
+                        clean_req_id,
+                        clean_summary,
+                        clean_artifact,
+                        now,
+                        now,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM tasks WHERE id = ?", (cursor.lastrowid,)).fetchone()
+                updated_row = dict(row)
+        notify_changed()
+        return updated_row
 
     clean_title = _make_chat_task_title(clean_target, prompt or outcome_raw, title)
     return task_create(
@@ -531,6 +629,15 @@ def _summarize_kanban_task(task: dict[str, Any]) -> dict[str, Any]:
     art = str(task.get("artifact_path") or "").strip()
     if art:
         out["artifact_path"] = art
+    owner = str(task.get("owner") or "").strip()
+    if owner:
+        out["owner"] = owner
+    tc_cnt = int(task.get("tool_calls") or 0)
+    if tc_cnt > 0:
+        out["tool_calls"] = tc_cnt
+    skills_used = str(task.get("skills_used") or "").strip()
+    if skills_used:
+        out["skills_used"] = skills_used
     if res_sum:
         out["result_summary"] = _clean_single_line(res_sum, 140)
     elif desc:
@@ -544,6 +651,25 @@ def _cleanup_cutoff(days: int, now: datetime | None) -> datetime:
     if type(days) is not int or not 1 <= days <= 36500:
         raise ValueError("Enter a whole number of days between 1 and 36500.")
     return (now if now is not None else datetime.now()) - timedelta(days=days)
+
+
+def normalize_done_retention_days(value: Any) -> int:
+    """Return 0 (never remove) or a whole number of days (1-36500) for done-card retention."""
+    if value is None or value == "":
+        return DEFAULT_DONE_RETENTION_DAYS
+    if isinstance(value, bool):
+        raise ValueError("Done-card retention must be Never (0) or a whole number of days.")
+    if isinstance(value, str) and value.strip().lower() in ("never", "off", "none"):
+        return 0
+    try:
+        days = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise ValueError("Done-card retention must be Never (0) or a whole number of days.") from None
+    if days == 0:
+        return 0
+    if not 1 <= days <= 36500:
+        raise ValueError("Done-card retention must be Never (0) or between 1 and 36500 days.")
+    return days
 
 
 def _is_older(timestamp: str, cutoff: datetime) -> bool:
@@ -578,6 +704,17 @@ def delete_previewed_completed(days: int, preview: list[dict[str, Any]], *, now:
     return deleted
 
 
+def auto_cleanup_completed(days: Any = DEFAULT_DONE_RETENTION_DAYS, *, now: datetime | None = None) -> int:
+    """Remove done cards older than the configured retention. 0 means Never (no cleanup)."""
+    clean_days = normalize_done_retention_days(days)
+    if clean_days == 0:
+        return 0
+    preview = preview_completed_cleanup(clean_days, now=now)
+    if not preview:
+        return 0
+    return delete_previewed_completed(clean_days, preview, now=now)
+
+
 def format_handoff(task: dict[str, Any], *, include_description: bool = False) -> str:
     """Draft an editable local note without copying or sending it."""
     title = ' '.join(task['title'].split())[:MAX_TITLE_LENGTH]
@@ -600,31 +737,240 @@ def format_handoff(task: dict[str, Any], *, include_description: bool = False) -
     return draft
 
 
+def task_claim(task_id: int | None = None, owner: str = "", *, force: bool = False) -> dict[str, Any]:
+    """Atomically claim a todo (or same-owner in_progress) task for a harness/agent."""
+    if task_id is None:
+        return {"error": "task_id is required to claim a task."}
+    try:
+        tid = int(task_id)
+    except (TypeError, ValueError):
+        return {"error": f"Invalid task_id '{task_id}'."}
+    clean_owner = _clean_single_line(owner, 64) or "agent"
+    now = datetime.now().isoformat()
+    with closing(_get_db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+        if row is None:
+            return {"error": f"Task with ID {tid} not found."}
+        cur_status = str(row["status"] or "todo").lower()
+        cur_owner = str(row["owner"] or "").strip()
+        if cur_status == "done" and not force:
+            return {"error": f"Task #{tid} is already done."}
+        if cur_status == "in_progress" and cur_owner and cur_owner.lower() != clean_owner.lower() and not force:
+            return {"error": f"Task #{tid} is already claimed by '{cur_owner}'."}
+        conn.execute(
+            "UPDATE tasks SET status = 'in_progress', owner = ?, updated_at = ? WHERE id = ?",
+            (clean_owner, now, tid),
+        )
+        updated = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone())
+    notify_changed()
+    return updated
+
+
+def task_complete(
+    task_id: int | None = None,
+    result_summary: str = "",
+    *,
+    artifact_path: str = "",
+    output: str = "",
+    owner: str = "",
+    skills_used: str = "",
+) -> dict[str, Any]:
+    """Mark a task done with summary, optional artifact path, output snippet, and skills used."""
+    if task_id is None:
+        return {"error": "task_id is required to complete a task."}
+    try:
+        tid = int(task_id)
+    except (TypeError, ValueError):
+        return {"error": f"Invalid task_id '{task_id}'."}
+    clean_sum = _clean_single_line(result_summary or output, MAX_SUMMARY_LENGTH)
+    clean_art = str(artifact_path or "").strip()[:512]
+    clean_owner = _clean_single_line(owner, 64)
+    clean_skills = _clean_single_line(skills_used, 256)
+    now = datetime.now().isoformat()
+    with closing(_get_db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+        if row is None:
+            return {"error": f"Task with ID {tid} not found."}
+        desc = str(row["description"] or "")
+        if output:
+            base = desc.split("\n\n--- Output ---\n", 1)[0].split("\n\n--- Error ---\n", 1)[0].strip()
+            clean_out = str(output).strip()[:MAX_CHAT_STORED_CHARS]
+            desc = f"{base[:MAX_CHAT_STORED_CHARS]}\n\n--- Output ---\n{clean_out}"[:MAX_DESC_LENGTH] if base else clean_out
+        merged_skills = str(row["skills_used"] or "").strip()
+        if clean_skills:
+            existing_set = [s.strip() for s in merged_skills.split(",") if s.strip()]
+            for s in clean_skills.split(","):
+                st = s.strip()
+                if st and st not in existing_set:
+                    existing_set.append(st)
+            merged_skills = ", ".join(existing_set)[:256]
+        conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'done',
+                result_summary = ?,
+                artifact_path = ?,
+                description = ?,
+                owner = ?,
+                skills_used = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                clean_sum or row["result_summary"],
+                clean_art or row["artifact_path"],
+                desc,
+                clean_owner or row["owner"],
+                merged_skills,
+                now,
+                tid,
+            ),
+        )
+        updated = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone())
+    notify_changed()
+    return updated
+
+
+def task_block(task_id: int | None = None, reason: str = "", *, owner: str = "") -> dict[str, Any]:
+    """Mark a task blocked with an explicit reason (e.g. needs confirmation or missing dependency)."""
+    if task_id is None:
+        return {"error": "task_id is required to block a task."}
+    try:
+        tid = int(task_id)
+    except (TypeError, ValueError):
+        return {"error": f"Invalid task_id '{task_id}'."}
+    clean_reason = _clean_single_line(reason, MAX_SUMMARY_LENGTH) or "Blocked waiting for input"
+    clean_owner = _clean_single_line(owner, 64)
+    now = datetime.now().isoformat()
+    with closing(_get_db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+        if row is None:
+            return {"error": f"Task with ID {tid} not found."}
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', result_summary = ?, owner = ?, updated_at = ? WHERE id = ?",
+            (clean_reason, clean_owner or row["owner"], now, tid),
+        )
+        updated = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone())
+    notify_changed()
+    return updated
+
+
+def task_record_tool_call(task_id: int | None, tool_name: str, *, owner: str = "") -> bool:
+    """Increment the linked card's tool-call counter and touch updated_at as a live heartbeat."""
+    if task_id is None:
+        return False
+    try:
+        tid = int(task_id)
+    except (TypeError, ValueError):
+        return False
+    now = datetime.now().isoformat()
+    clean_owner = _clean_single_line(owner, 64)
+    try:
+        with closing(_get_db()) as conn, conn:
+            cursor = conn.execute(
+                """
+                UPDATE tasks
+                SET tool_calls = coalesce(tool_calls, 0) + 1,
+                    owner = CASE WHEN owner = '' AND ? != '' THEN ? ELSE owner END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (clean_owner, clean_owner, now, tid),
+            )
+            changed = cursor.rowcount > 0
+        if changed:
+            notify_changed()
+        return changed
+    except Exception:
+        return False
+
+
+def task_brief(query: str = "", *, owner: str = "", limit: int = 12) -> dict[str, Any]:
+    """One-shot compact startup bundle: open tasks + Hermes core memory + Level 0 skills index."""
+    clean_limit = max(1, min(int(limit or 12), 40))
+    all_rows = task_list(limit=60)
+    open_rows = [r for r in all_rows if r.get("status") in ("in_progress", "blocked", "todo")]
+    q = str(query or "").strip().lower()
+    if q:
+        terms = [t for t in q.split() if len(t) >= 2]
+        if terms:
+            matched = [r for r in open_rows if any(t in f"{r.get('title', '')} {r.get('description', '')} {r.get('target', '')}".lower() for t in terms)]
+            open_rows = matched or open_rows
+    if owner:
+        ow = owner.strip().lower()
+        open_rows.sort(key=lambda r: (0 if str(r.get("owner") or r.get("target") or "").lower().find(ow) >= 0 else 1, r.get("status") != "in_progress"))
+    core_mem: dict[str, Any] = {}
+    try:
+        from modules.memory import core_memory_read
+
+        cm = core_memory_read("both")
+        core_mem = {
+            "user": cm.get("user", ""),
+            "user_budget": f"{cm.get('user_chars', 0)}/{cm.get('user_limit', 1375)}",
+            "memory": cm.get("memory", ""),
+            "memory_budget": f"{cm.get('memory_chars', 0)}/{cm.get('memory_limit', 2200)}",
+        }
+    except Exception:
+        pass
+    skills_idx: list[dict[str, Any]] = []
+    try:
+        from modules.skills_store import skill_match
+
+        skills_idx = skill_match(query, limit=10)
+    except Exception:
+        pass
+    return {
+        "open_tasks": [_summarize_kanban_task(r) for r in open_rows[:clean_limit]],
+        "open_count": len(open_rows),
+        "core_memory": core_mem,
+        "skills_index": skills_idx,
+        "workflow": "1) claim/create task -> 2) call tools with task_id -> 3) complete (+ skill_save / core_update if reusable)",
+    }
+
+
 def task_board(
-    action: Literal["list", "get", "create", "update", "delete"] = "list",
+    action: Literal["brief", "list", "get", "create", "claim", "update", "block", "complete", "delete"] = "list",
     task_id: int | None = None,
     title: str = "",
     description: str = "",
     status: str = "",
     priority: str = "",
-    limit: int = 50
+    limit: int = 50,
+    owner: str = "",
+    query: str = "",
+    result_summary: str = "",
+    artifact_path: str = "",
+    skills_used: str = "",
 ) -> dict[str, Any] | list[dict[str, Any]] | str:
-    """Manage persistent Kanban tasks (list, get, create, update, delete).
+    """Manage the shared Kanban board (brief, list, get, create, claim, update, block, complete, delete).
 
     Args:
-        action: 'list' (compact rows), 'get' (one full card), 'create', 'update', or 'delete'.
-        task_id: Task ID for 'get', 'update', or 'delete'.
+        action: 'brief' (startup context + core memory + skill index), 'list', 'get', 'create', 'claim', 'update', 'block', 'complete', or 'delete'.
+        task_id: Task ID for 'get', 'claim', 'update', 'block', 'complete', or 'delete'.
         title: Task title for 'create' or 'update'.
         description: Task description for 'create' or 'update'.
         status: 'todo', 'in_progress', 'done', or 'blocked'.
         priority: 'low', 'medium', 'high', or 'urgent'.
-        limit: Max tasks returned for 'list' (default 50).
+        limit: Max tasks returned for 'list'/'brief' (default 50).
+        owner: Harness/agent id claiming or updating the task (e.g. 'hermes', 'buffy', 'gemini_web').
+        query: Optional filter term for 'brief' or 'list'.
+        result_summary: Short outcome or block reason for 'complete'/'block'/'update'.
+        artifact_path: Optional output file path for 'complete'.
+        skills_used: Optional comma-separated skill slugs used for 'complete'.
     """
     act = str(action or "list").strip().lower()
+    if act == "brief":
+        return task_brief(query=query, owner=owner, limit=min(limit, 25))
     if act == "list":
         if task_id is not None:
             return task_get(task_id=task_id)
         rows = task_list(status=status or None, priority=priority or None, limit=limit)
+        if query:
+            q_low = str(query).strip().lower()
+            rows = [r for r in rows if q_low in f"{r.get('title', '')} {r.get('description', '')} {r.get('target', '')} {r.get('owner', '')}".lower()]
         return [_summarize_kanban_task(r) for r in rows]
     if act in ("get", "inspect"):
         return task_get(task_id=task_id)
@@ -635,6 +981,19 @@ def task_board(
             priority=priority or "medium",
             status=status or "todo",
             source="mcp",
+            target=owner,
+        )
+    if act == "claim":
+        return task_claim(task_id=task_id, owner=owner)
+    if act == "block":
+        return task_block(task_id=task_id, reason=result_summary or description, owner=owner)
+    if act == "complete":
+        return task_complete(
+            task_id=task_id,
+            result_summary=result_summary or description,
+            artifact_path=artifact_path,
+            owner=owner,
+            skills_used=skills_used,
         )
     if act == "update":
         return task_update(
@@ -643,7 +1002,9 @@ def task_board(
             title=title or None,
             description=description if description else None,
             priority=priority or None,
+            result_summary=result_summary or None,
+            artifact_path=artifact_path or None,
         )
     if act == "delete":
         return task_delete(task_id=task_id)
-    return {"error": f"Unknown task_board action '{action}'. Valid: 'list', 'get', 'create', 'update', 'delete'."}
+    return {"error": f"Unknown task_board action '{action}'. Valid: 'brief', 'list', 'get', 'create', 'claim', 'update', 'block', 'complete', 'delete'."}

@@ -18,7 +18,7 @@
   <img src="assets/cockpit_dark.png" alt="Cockpit dashboard (dark mode)" width="95%">
 </p>
 
-**Contents:** [Quickstart](#-quickstart) · [Connect to ChatGPT, Claude, Gemini or Mammouth.ai](#-connect-to-chatgpt-claude-gemini-or-mammouthai) · [Exposure modes](#-exposure-modes) · [Safety defaults](#%EF%B8%8F-safety-defaults) · [What's new](#-whats-new-in-v097) · [Modules](#%EF%B8%8F-modules--tools) · [FAQ](#-faq) · [Developers](#-for-developers) · [Disclaimer](#%EF%B8%8F-disclaimer)
+**Contents:** [Quickstart](#-quickstart) · [Connect to ChatGPT, Claude, Gemini or Mammouth.ai](#-connect-to-chatgpt-claude-gemini-or-mammouthai) · [Exposure modes](#-exposure-modes) · [Safety defaults](#%EF%B8%8F-safety-defaults) · [What's new](#-whats-new-in-v099-beta) · [Modules](#%EF%B8%8F-modules--tools) · [FAQ](#-faq) · [Developers](#-for-developers) · [Disclaimer](#%EF%B8%8F-disclaimer)
 
 ---
 
@@ -28,7 +28,7 @@ No Python, Git or terminal needed — the release is a self-contained package.
 
 For an AI assistant joining your session, share the [Defrostr quick start for AI assistants](assets/DEFROSTR_QUICKSTART.md). Review it before sharing; there is no need to attach account credentials or copy your configuration.
 
-1. **Download** [`Defrostr-v0.9.7-windows-x64.zip`](https://github.com/hellforgex/Mammouth-Defroster-9000/releases/latest) (~133 MB).
+1. **Download** [`Defrostr-v0.9.9-beta-windows-x64.zip`](https://github.com/hellforgex/Mammouth-Defroster-9000/releases/latest) (~133 MB).
 2. **Extract** it anywhere, e.g. `C:\Defrostr`.
 3. **Start** `start_gui.bat` (or `Defrostr.exe`).
 4. **Pick an exposure mode** ([see below](#-exposure-modes)) and click **`▶ Start Server`**.
@@ -37,7 +37,7 @@ For an AI assistant joining your session, share the [Defrostr quick start for AI
 
 ## Cockpit shortcuts and task handoffs
 
-- **Chat apps** opens enabled embedded providers or built-in internal WebView2 chat tabs (**Qwen Chat**, **Mistral Vibe Code Web**, **Grok**, and **HuggingChat**). Embedded third-party web-app tabs use isolated profiles and do not expose MCP automation or automatic MCP setup.
+- **Chat apps** opens enabled embedded providers or built-in internal WebView2 chat tabs (**Qwen Chat**, **Mistral Vibe Code Web**, **Grok**, **HuggingChat**, and **Buffy**). Embedded third-party web-app tabs use isolated profiles and do not expose MCP automation or automatic MCP setup.
 - **Sections → Show shortcuts** saves which optional sections and built-in web-app tabs appear. Dashboard, Settings, and Security stay accessible. Existing embedded provider settings are unchanged.
 - **Sections → MCP tool selection** restricts the server to checked tools already allowed by the active profile and enabled modules. An empty selection disables all MCP tools. Use **Use profile defaults** to remove the restriction. Refresh the tool list in clients that cache it.
 - **Sections → Kanban handoff & cleanup** creates an editable draft for manual sharing and previews cleanup of done cards last updated more than your chosen number of days ago. Nothing is sent automatically, and deletion requires confirmation.
@@ -121,6 +121,52 @@ Tunnels are **never started automatically** unless you enable `auto_tunnel` your
 
 ---
 
+## ✨ What's New in v0.9.9-beta
+
+- **Hub MCP Listing Mode (`server.tool_listing: "hub"`):** Exposes a token-lean core toolset — `task_board`, `knowledge_hub`, `defroster_catalog`, and `defroster_execute_tool` (plus optional `powershell_exec` controlled by `server.hub_include_shell`, default `true`) — keeping initial MCP tool discovery minimal while every enabled tool remains callable through `defroster_execute_tool`.
+- **Bounded Core Memory & Shared Skills (`modules/memory.py`, `modules/skills_store.py`):** Adds persistent `data/memory/USER.md` (`1,375` chars) and `data/memory/MEMORY.md` (`2,200` chars) with strict non-truncating limits, alongside a progressive-disclosure `data/skills/<slug>/SKILL.md` library exposed via `knowledge_hub` (`core_read`, `core_update`, `memory_search`, `memory_save`, `memory_delete`, `skill_list`, `skill_get`, `skill_save`, `skill_delete`, `skill_record_outcome`).
+- **Atomic Taskboard Lifecycle:** Adds `task_claim`, `task_complete`, `task_block`, and `task_brief` with heartbeat/tool-call tracking on the Kanban board for safer multi-agent coordination.
+- **Workspace Status Board, ComfyUI Link & Auto-Reconnect:**
+  - Workspace agent chat panel, status board (`working` / `queued` / `blocked` / `failed` / `done`), pixel status figures, done-card pagination, and configurable completed-card retention (`workspace_ui.done_retention_days`, default `30`).
+  - Inline approval prompt detection (English and German) transitioning active tasks through `blocked` → `in_progress` → `done`, plus a 300 s checkup loop.
+  - ComfyUI status probe and local auto-discovery (`modules/comfyui.py`, `comfyui.url`, default `http://127.0.0.1:8188`).
+  - Automatic tab recovery, stale-fence reconciliation, startup tab restore, and persisted `server.public_mcp_url` / `gemini_browser.devmode_app_name` so connectors survive restarts.
+- **Build & Packaging Hardening (`Defrostr.spec`, `build.bat`):** Embeds Windows PE version info (`FileVersion` / `ProductVersion` read from `pyproject.toml`), disables UPX packing (`upx=False`), adds an early boot splash, and aligns version metadata across the GUI, server, Cockpit UI, and packaging scripts to `0.9.9-beta`.
+- **Security Hardening (Audit Fixes):**
+  - **M1:** Tunnel forwarding headers (`CF-Connecting-IP`, `X-Forwarded-For`) claiming loopback IPs are downgraded to `tunnel-unknown` and never inherit the loopback lockout exemption.
+  - **M2:** Unauthenticated `/oauth/register` always generates `client_id` server-side (`mcp_<hex>`), preventing overwriting existing clients.
+  - **M4:** SSRF validation now blocks all non-global and unspecified IPs (`not ip.is_global`, `is_unspecified`), including CGNAT/Tailscale `100.64.0.0/10` and `0.0.0.0`.
+  - **L2:** Constant-time comparisons (`_const_time_eq`) encode UTF-8 bytes so non-ASCII tokens/secrets fail cleanly with `401` and preserve lockout accounting.
+  - **L5:** `generate_secure_token()` now produces 256-bit tokens (`mc_` + 64 hex chars).
+  - **L8:** Proper PowerShell single-quote escaping in `qwen_integration.launch_qwen_cli`.
+  - **S2:** `desktop_open` normalizes `file://` URIs, NTFS ADS suffixes, and trailing dots/spaces before enforcing Read-Only extension and workspace boundary checks.
+  - **S3:** `is_secret_file` strips NTFS alternate data streams (`::...`) and Windows trailing dots/spaces before matching secret patterns.
+
+### New configuration keys (v0.9.9-beta)
+
+| Key | Default | Purpose |
+| :--- | :--- | :--- |
+| `server.tool_listing` | `"compact"` | `"full"`, `"compact"`, `"lazy"`, or `"hub"`. |
+| `server.hub_include_shell` | `true` | Advertise `powershell_exec` separately in `"hub"` mode (only when PowerShell is enabled). |
+| `server.public_mcp_url` | `""` | Persisted last-known public `/mcp` URL reused across restarts. |
+| `modules.memory.user_char_limit` | `1375` | Hard character cap for `data/memory/USER.md`. |
+| `modules.memory.memory_char_limit` | `2200` | Hard character cap for `data/memory/MEMORY.md`. |
+| `modules.memory.core_memory_dir` | `"./data/memory"` | Directory for bounded core memory files. |
+| `modules.skills.enabled` | `true` | Enables the shared `SKILL.md` library. |
+| `modules.skills.mirror_markdown` | `true` | Mirrors skill records to `SKILL.md` files on disk. |
+| `modules.skills.dir` | `"./data/skills"` | Root directory for `SKILL.md` packages. |
+| `gemini_browser.devmode_app_name` | `""` | Saved Gemini DevMode app name re-selected after restart. |
+| `comfyui.url` | `"http://127.0.0.1:8188"` | Base URL for the Workspace ComfyUI status probe. |
+| `workspace_ui.done_retention_days` | `30` | Automatic retention window for completed Workspace cards. |
+
+## ✨ What's New in v0.9.8
+
+- **Buffy Chat App (`buffy_web`):** Built-in embedded chat app for the Freebuff web assistant ([freebuff.com/?mode=buffy](https://freebuff.com/?mode=buffy)) with an isolated WebView2 profile (`data/web_app_profiles/buffy`). Open it from **Chat apps**, the sidebar/rail or the Modern Cockpit, or address it with Chat Tab Control and the scheduler target `buffy_web` (`tab_send`, `tab_read`, `broadcast`, `relay`). Sign in to Freebuff inside the tab; Defrostr stores no Freebuff credential. Design note: Defrostr has no OpenAI-compatible provider layer, so Buffy uses the existing built-in embedded chat app pattern.
+- **Agent Hub Tab Bridge for LAN HTTP:** Embedded Agent Hub agent tabs on a plain-HTTP local-network address now get the page bridge, so `tab_send` and `tab_read` work with them. The bridge accepts only the exact configured origin and current document; other plain-HTTP non-loopback pages stay refused. Generic selectors also cover common self-hosted chat layouts.
+- **Chat Tab Bridge Selectors:** Agent Hub / generic embedded chat tabs now bind the page bridge to the chat panel instead of the first `<main>` element. Textarea composers, aria-label send buttons, message and stop selectors are covered, so `tab_send`, `tab_read` and response waiting work with self-hosted agent UIs.
+- **Mammouth.ai & ChatGPT Web:** Added a dedicated Mammouth bridge profile for the current textarea composer and message markup, localized send/stop selectors, and updated ChatGPT Web composer/send selectors for the current editor and localized labels.
+- **Scheduler Path:** The legacy web-chat prompt sender uses the same selector fallbacks.
+
 ## ✨ What's New in v0.9.7
 
 - **Modern WebView2 Cockpit Shell (`server.modern_ui: true`):** New HTML/CSS/JS cockpit interface (`modern_cockpit.py`, `cockpit_bridge.py`, `assets/cockpit_ui/`) with command palette (`Ctrl+K`), live telemetry, masked secret snapshots, Kanban board, and built-in chat apps (**Qwen Chat**, **Mistral Vibe Code Web**, **Grok**, **HuggingChat**). Classic CustomTkinter UI stays available via `modern_ui: false`.
@@ -192,7 +238,7 @@ Full history: [`CHANGELOG.md`](CHANGELOG.md) · [`RELEASE_NOTES.md`](RELEASE_NOT
   <img src="assets/cockpit_tools.png" alt="Module overview in the cockpit" width="95%">
 </p>
 
-18 switchable modules (46 module tools) plus 3 always-on core hub tools (`defroster_catalog`, `defroster_health_check`, `defroster_execute_tool`) = **49 streamlined tools**. Defaults as shipped in `config.example.json`.
+18 switchable modules (46 module tools) plus 3 always-on core hub tools (`defroster_catalog`, `defroster_health_check`, `defroster_execute_tool`) = **49 streamlined tools**. In `server.tool_listing: "hub"` mode, `knowledge_hub` is additionally advertised as a compact facade for core memory, archive recall, and shared `SKILL.md` skills. Defaults as shipped in `config.example.json`.
 
 | Module | Default | Tools | What it does | Canonical tools |
 | :--- | :---: | :---: | :--- | :--- |
@@ -275,6 +321,8 @@ uv run gui.py
 │   ├── modern_cockpit.py  # Modern WebView2 Cockpit Shell host
 │   ├── cockpit_bridge.py  # Loopback bridge for modern cockpit UI
 │   ├── agent_hub.py       # Self-hosted Agent Hub manager
+│   ├── comfyui.py         # ComfyUI status probe & local auto-discovery
+│   ├── skills_store.py    # Shared progressive-disclosure SKILL.md library
 │   ├── browser_agent.py   # Playwright multi-browser agent
 │   ├── screen_capture.py  # Desktop vision + consent gate
 │   ├── desktop_input.py   # Win32 mouse & keyboard

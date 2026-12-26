@@ -8,6 +8,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 from pathlib import Path
@@ -78,6 +79,7 @@ _WEB_TAB_KEYS = (
     "Mistral Vibe Code Web",
     "Grok",
     "HuggingChat",
+    "Buffy",
 )
 
 
@@ -90,11 +92,320 @@ def _mask_secret(val: str) -> str:
     return f"{s[:4]}{'•' * 12}{s[-4:]}"
 
 
+# ---------------------------------------------------------------------------
+# Workspace agent chat + manager figure helpers
+# ---------------------------------------------------------------------------
+
+_BUILTIN_CHAT_AGENTS: tuple[tuple[str, str, str], ...] = (("Buffy", "buffy_web", "buffy"),)
+FIGURE_KEYS: tuple[str, ...] = ("buffy", "hermes", "agent_zero")
+FIGURE_LABELS: dict[str, str] = {
+    "buffy": "Buffy",
+    "hermes": "Hermes",
+    "agent_zero": "Agent Zero",
+}
+WORKSPACE_AGENT_IDS: tuple[str, ...] = ("buffy", "hermes", "agent-zero")
+_WORKSPACE_RELOAD_CODES = (
+    "unsupported_page", "stale_in_flight", "timeout", "bridge_not_ready",
+    "tab_unavailable", "tab_fenced", "composer_not_found", "navigated",
+)
+# Leftover states that the next send reconciles automatically (at most one reload, never a resend).
+_WORKSPACE_AUTO_RECOVER_CODES = (
+    "stale_in_flight", "tab_fenced", "navigated", "timeout", "bridge_not_ready", "tab_unavailable",
+)
+_AGENT_COLORS: dict[str, str] = {
+    "buffy": "#f472b6",
+    "hermes": "#f59e0b",
+    "agent-zero": "#38bdf8",
+    "agent_zero": "#38bdf8",
+    "agentzero": "#38bdf8",
+    "agent zero": "#38bdf8",
+}
+_AGENT_COLOR_FALLBACKS = ("#a78bfa", "#34d399", "#fb7185", "#60a5fa", "#facc15", "#2dd4bf")
+
+_APPROVAL_HINTS = (
+    "approv", "allow", "confirm", "permission", "consent", "authoriz", "allow access", "grant access",
+    "erlauben", "genehmig", "zulass", "bestätig", "zustimm", "zugriff gewähren",
+    "needs you", "needs a decision", "needs decision", "needs the user", "needs user", "user input",
+    "user action", "waiting on you", "waiting for you", "dialog",
+)
+_LOGIN_HINTS = (
+    "sign in", "signed in", "sign-in", "login", "log in", "not_logged_in", "login_required",
+    "captcha", "2fa", "verification", "composer_not_empty", "draft", "tab_fenced", "tab_busy",
+)
+_LLM_GONE_HINTS = (
+    "llm unavailable", "llm is gone", "llm gone", "llm not available", "llm not responding",
+    "llm_unavailable", "llm_gone", "no llm", "model unavailable", "model is unavailable",
+    "model not available", "model gone",
+)
+_MCP_UNAVAILABLE_HINTS = (
+    "mcp unavailable", "mcp is unavailable", "mcp not available", "mcp server unavailable",
+    "mcp server not available", "mcp_unavailable", "mcp disconnected", "mcp connection",
+    "mcp is down", "mcp down",
+)
+
+
+def _agent_color(agent_id: str, name: str = "") -> str:
+    for key in (str(agent_id or "").strip().lower(), str(name or "").strip().lower()):
+        if key in _AGENT_COLORS:
+            return _AGENT_COLORS[key]
+    seed = sum(ord(ch) for ch in f"{agent_id}:{name}")
+    return _AGENT_COLOR_FALLBACKS[seed % len(_AGENT_COLOR_FALLBACKS)]
+
+
+def figure_key_for_agent(agent_id: str = "", name: str = "") -> str:
+    raw = f"{agent_id or ''} {name or ''}".strip().lower()
+    if "buffy" in raw:
+        return "buffy"
+    if "hermes" in raw:
+        return "hermes"
+    if any(tag in raw for tag in ("agent-zero", "agent_zero", "agentzero", "agent zero")):
+        return "agent_zero"
+    return ""
+
+
+def normalize_figure_flags(ws_cfg: dict[str, Any] | None) -> dict[str, bool]:
+    """Per-figure visibility flags for the three Workspace agents (Buffy, Hermes, Agent Zero)."""
+    cfg = ws_cfg if isinstance(ws_cfg, dict) else {}
+    flags = {key: True for key in FIGURE_KEYS}
+    stored = cfg.get("figures") if isinstance(cfg.get("figures"), dict) else {}
+    for key in FIGURE_KEYS:
+        if key in stored:
+            flags[key] = bool(stored[key])
+    return flags
+
+
+def workspace_chat_reload_hint(target: str, code: str = "") -> str:
+    label = "Buffy" if target == "buffy_web" else (
+        target.split(":", 1)[1].replace("-", " ").replace("_", " ").title() if ":" in target else target
+    )
+    if code == "unsupported_page":
+        return f"The {label} page is not readable (unsupported page). Reload the tab to recover, then send again."
+    if code == "stale_in_flight":
+        return f"{label} was stuck on an old request. The stale state was cleared. Reload the tab if the page does not answer."
+    if code in ("timeout", "tab_busy"):
+        return f"{label} stayed busy. Reload the tab if the page does not answer."
+    return f"The {label} tab is not responding. Reload the tab to recover."
+
+
+def classify_blocked_summary(summary: str) -> str:
+    """Classify a stalled card: 'failed' only for a gone LLM / unavailable MCP, 'blocked' only for
+    a confirmation/approval request, 'waiting' for sign-in or other user action, and 'blocked'
+    for a manual card without a summary."""
+    text = str(summary or "").strip().lower()
+    if not text:
+        return "blocked"
+    if any(hint in text for hint in _LLM_GONE_HINTS) or any(hint in text for hint in _MCP_UNAVAILABLE_HINTS):
+        return "failed"
+    if any(hint in text for hint in _APPROVAL_HINTS):
+        return "blocked"
+    if any(hint in text for hint in _LOGIN_HINTS):
+        return "waiting"
+    return "waiting"
+
+
+def _workspace_agents_from_cfg(cfg: dict[str, Any], app: Any = None) -> list[dict[str, Any]]:
+    from modules.agent_hub import normalize_agent_hub
+
+    hidden: set[str] = set()
+    if app is not None and hasattr(app, "_hidden_shortcuts"):
+        try:
+            hidden = set(app._hidden_shortcuts())
+        except Exception:
+            hidden = set()
+    builtin_apps = getattr(app, "_BUILTIN_WEB_APPS", None) if app is not None else None
+    if not isinstance(builtin_apps, dict):
+        builtin_apps = {"Buffy": ("buffy", "https://freebuff.com/?mode=buffy")}
+    agents: list[dict[str, Any]] = []
+    for label, target, slug in _BUILTIN_CHAT_AGENTS:
+        # Buffy is a fixed Workspace agent (config list: workspace_ui.agents).
+        if slug != "buffy" or slug not in WORKSPACE_AGENT_IDS:
+            continue
+        if label in builtin_apps and label not in hidden:
+            meta = builtin_apps.get(label)
+            url = str(meta[1]) if isinstance(meta, (tuple, list)) and len(meta) > 1 else ""
+            agents.append({
+                "target": target,
+                "label": label,
+                "id": slug,
+                "kind": "builtin",
+                "color": _agent_color(slug, label),
+                "figure": figure_key_for_agent(slug, label),
+                "url": url,
+            })
+    hub = normalize_agent_hub(cfg.get("agent_hub"))
+    if hub.get("enabled"):
+        for ag in hub.get("agents") or []:
+            if ag.get("type") != "agent" or not ag.get("enabled", True):
+                continue
+            aid = str(ag.get("id") or "").strip()
+            aid_norm = aid.lower().replace("_", "-")
+            if not aid or aid_norm not in WORKSPACE_AGENT_IDS or aid_norm == "buffy":
+                continue  # only Hermes and Agent Zero stay in the Workspace (Buffy is built in)
+            name = str(ag.get("name") or aid).strip() or aid
+            agents.append({
+                "target": f"agent_web:{aid}",
+                "label": name,
+                "id": aid,
+                "kind": "agent",
+                "color": _agent_color(aid, name),
+                "figure": figure_key_for_agent(aid, name),
+                "url": str(ag.get("url") or ""),
+            })
+    return agents
+
+
+def _pick_workspace_manager(agents: list[dict[str, Any]], cfg: dict[str, Any]) -> dict[str, Any] | None:
+    if not agents:
+        return None
+    ws_cfg = cfg.get("workspace_ui") if isinstance(cfg.get("workspace_ui"), dict) else {}
+    pref = str(ws_cfg.get("manager_agent") or "").strip().lower()
+    hub_active = str((cfg.get("agent_hub") or {}).get("active") or "").strip().lower()
+
+    def _matches(agent: dict[str, Any], key: str) -> bool:
+        return bool(key) and key in (agent["id"].lower(), agent["target"].lower(), agent["label"].lower())
+
+    if pref:
+        for agent in agents:
+            if _matches(agent, pref):
+                return agent
+    if hub_active:
+        for agent in agents:
+            if _matches(agent, hub_active):
+                return agent
+    agent_kind = [a for a in agents if a["kind"] == "agent"]
+    for agent in agent_kind:
+        if "hermes" in agent["id"].lower() or "hermes" in agent["label"].lower():
+            return agent
+    if agent_kind:
+        return agent_kind[0]
+    return agents[0]
+
+
+def _merge_agent_runtime(agents: list[dict[str, Any]], tab_states: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    by_target = {
+        str(t.get("target") or ""): t for t in (tab_states or []) if isinstance(t, dict)
+    }
+    out: list[dict[str, Any]] = []
+    for agent in agents:
+        tab = by_target.get(agent["target"]) or {}
+        state = str(tab.get("state") or "unknown")
+        entry = dict(agent)
+        if not entry.get("figure"):
+            entry["figure"] = figure_key_for_agent(str(agent.get("id") or ""), str(agent.get("label") or ""))
+        entry.update({
+            "opened": bool(tab.get("opened", False)),
+            "state": state,
+            "busy": state == "busy" or bool(tab.get("in_flight")),
+            "blocked": bool(tab.get("blocked")),
+            "queued": int(tab.get("queued") or 0),
+            "fenced": str(tab.get("fenced") or ""),
+            "detail": str(tab.get("detail") or ""),
+            "chat_title": str(tab.get("title") or ""),
+        })
+        out.append(entry)
+    return out
+
+
+def _active_workspace_target(agents: list[dict[str, Any]], cfg: dict[str, Any]) -> str:
+    hub_active = str((cfg.get("agent_hub") or {}).get("active") or "").strip().lower()
+    if hub_active:
+        for agent in agents:
+            if hub_active in (agent["id"].lower(), agent["target"].lower(), agent["label"].lower()):
+                return agent["target"]
+    mgr = _pick_workspace_manager(agents, cfg)
+    return str(mgr["target"]) if mgr else ""
+
+
+def _build_manager_state(
+    manager: dict[str, Any] | None,
+    cfg: dict[str, Any],
+    tab_states: list[dict[str, Any]] | None,
+    tasks: list[dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    if manager is None:
+        return None
+    target = manager["target"]
+    aid = manager["id"].lower()
+    label = manager["label"].lower()
+    active_target = _active_workspace_target(_workspace_agents_from_cfg(cfg), cfg)
+    tab = next((t for t in (tab_states or []) if isinstance(t, dict) and str(t.get("target") or "") == target), None) or {}
+    tab_state = str(tab.get("state") or "")
+    busy = tab_state == "busy" or bool(tab.get("in_flight"))
+    status = "working" if busy else "idle"
+    reason = "Answering in chat" if busy else ""
+
+    def _targets_manager(task: dict[str, Any]) -> bool:
+        raw = str(task.get("target") or "").strip().lower()
+        if not raw:
+            return False
+        if raw in (aid, target.lower(), label):
+            return True
+        if raw == "agent_web" and active_target == target:
+            return True
+        return False
+
+    running_task = None
+    waiting_task = None
+    queued_task = None
+    for task in tasks or []:
+        if not isinstance(task, dict) or not _targets_manager(task):
+            continue
+        st = str(task.get("status") or "").strip().lower()
+        summary = str(task.get("result_summary") or "").strip()
+        if st == "in_progress":
+            if summary.lower().startswith("queued"):
+                queued_task = queued_task or task
+            else:
+                running_task = running_task or task
+        elif st == "blocked":
+            if classify_blocked_summary(summary) in ("blocked", "waiting"):
+                waiting_task = waiting_task or task
+        elif st == "todo":
+            queued_task = queued_task or task
+
+    if running_task is not None:
+        busy = True
+        status = "working"
+        reason = f"Task #{running_task.get('id')} running"
+    elif not busy:
+        if tab.get("blocked"):
+            status = "waiting"
+            reason = "Needs your confirmation"
+        elif tab_state == "not_logged_in":
+            status = "waiting"
+            reason = "Needs sign-in"
+        elif tab.get("fenced"):
+            status = "waiting"
+            reason = "Check the chat page"
+        elif waiting_task is not None:
+            status = "waiting"
+            reason = f"Task #{waiting_task.get('id')} needs you"
+        elif int(tab.get("queued") or 0) > 0:
+            status = "queued"
+            reason = f"{int(tab.get('queued') or 0)} queued"
+        elif queued_task is not None:
+            status = "queued"
+            reason = f"Task #{queued_task.get('id')} queued"
+        else:
+            status = "idle"
+            reason = ""
+    return {
+        "target": target,
+        "id": manager["id"],
+        "label": manager["label"],
+        "color": manager["color"],
+        "busy": bool(busy),
+        "status": status,
+        "reason": reason,
+    }
+
+
 class CockpitBridge:
     """Thread-safe dispatcher translating Modern WebView2 UI actions into Defrostr backend calls."""
 
     def __init__(self, app: Any):
         self.app = app
+        self._ws_readers: dict[str, dict[str, Any]] = {}
         self._handlers: dict[str, Any] = {
             "get_state": self._act_get_state,
             "get_telemetry": self._act_get_telemetry,
@@ -113,6 +424,7 @@ class CockpitBridge:
             "save_mammouth_code": self._act_save_mammouth_code,
             "launch_mammouth_code": self._act_launch_mammouth_code,
             "set_tool_profile": self._act_set_tool_profile,
+            "set_tool_listing": self._act_set_tool_listing,
             "set_module_enabled": self._act_set_module_enabled,
             "set_tool_allowlist": self._act_set_tool_allowlist,
             "save_security": self._act_save_security,
@@ -131,12 +443,21 @@ class CockpitBridge:
             "kanban_cleanup_preview": self._act_kanban_cleanup_preview,
             "kanban_cleanup_delete": self._act_kanban_cleanup_delete,
             "tab_dispatch": self._act_tab_dispatch,
+            "workspace_chat_read": self._act_workspace_chat_read,
+            "workspace_chat_send": self._act_workspace_chat_send,
+            "workspace_chat_open": self._act_workspace_chat_open,
+            "workspace_chat_reload": self._act_workspace_chat_reload,
+            "workspace_ui_save": self._act_workspace_ui_save,
             "scheduler_create": self._act_scheduler_create,
             "scheduler_toggle": self._act_scheduler_toggle,
             "scheduler_run_now": self._act_scheduler_run_now,
             "scheduler_delete": self._act_scheduler_delete,
             "memory_save": self._act_memory_save,
             "memory_delete": self._act_memory_delete,
+            "core_memory_save": self._act_core_memory_save,
+            "skill_save": self._act_skill_save,
+            "skill_delete": self._act_skill_delete,
+            "skills_open_folder": self._act_skills_open_folder,
             "prompt_copy": self._act_prompt_copy,
             "prompt_send": self._act_prompt_send,
             "ssh_save": self._act_ssh_save,
@@ -147,6 +468,8 @@ class CockpitBridge:
             "grant_screen_consent": self._act_grant_screen_consent,
             "pick_workspace_folder": self._act_pick_workspace_folder,
             "open_external_url": self._act_open_external_url,
+            "comfyui_open": self._act_comfyui_open,
+            "comfyui_check": self._act_comfyui_check,
             "check_updates": self._act_check_updates,
             "open_quickstart": self._act_open_quickstart,
         }
@@ -338,8 +661,23 @@ class CockpitBridge:
         except Exception:
             tab_states = []
 
+        workspace_chat = self._build_workspace_chat(cfg, tab_states, tasks_raw)
+        comfyui_state = self._comfyui_state(cfg, discover=False, save=False, timeout=0.25)
+        try:
+            from modules.memory import core_memory_read
+            core_mem = core_memory_read("both")
+        except Exception:
+            core_mem = {"user": "", "user_chars": 0, "user_limit": 1375, "memory": "", "memory_chars": 0, "memory_limit": 2200}
+        try:
+            from modules import skills_store
+            skills_raw = skills_store.skill_get_all(limit=200)
+            skills_info = skills_store.skills_stats()
+        except Exception:
+            skills_raw = []
+            skills_info = {"total": 0, "uses": 0, "successes": 0, "failures": 0, "dir": ""}
+
         return {
-            "version": str(getattr(self.app, "APP_VERSION", "v0.9.7")),
+            "version": str(getattr(self.app, "APP_VERSION", "v0.9.9-beta")),
             "server": {
                 "running": bool(getattr(self.app, "is_server_running", False)),
                 "uptime_sec": uptime_sec,
@@ -402,7 +740,12 @@ class CockpitBridge:
             "kanban": tasks_raw,
             "scheduler": sched_raw,
             "memory": mem_raw,
+            "core_memory": core_mem,
+            "skills": skills_raw,
+            "skills_stats": skills_info,
             "tab_states": tab_states,
+            "workspace_chat": workspace_chat,
+            "comfyui": comfyui_state,
             "prompts": DEFAULT_PROMPTS,
             "hosts": hosts_safe,
             "clients": {
@@ -642,6 +985,22 @@ class CockpitBridge:
         server.register_active_tools()
         server.broadcast_tool_list_changed()
         return {"state": self.build_state_snapshot()}
+
+    def _act_set_tool_listing(self, params: dict[str, Any]) -> dict[str, Any]:
+        mode = str(params.get("mode") or "compact").strip().lower()
+        if mode not in ("compact", "lazy", "hub", "full"):
+            raise ValueError(f"Unknown tool listing mode: {mode}")
+        cfg = self._cfg()
+        cfg.setdefault("server", {})["tool_listing"] = mode
+        save_config(cfg)
+        if isinstance(getattr(self.app, "config_data", None), dict):
+            self.app.config_data.setdefault("server", {})["tool_listing"] = mode
+        try:
+            import server
+            server.broadcast_tool_list_changed()
+        except Exception:
+            pass
+        return {"mode": mode, "state": self.build_state_snapshot()}
 
     def _act_set_module_enabled(self, params: dict[str, Any]) -> dict[str, Any]:
         mod = str(params.get("module") or "").strip()
@@ -942,6 +1301,9 @@ class CockpitBridge:
             "gemini": "gemini_web",
             "mammouth": "mammouth_web",
             "agent_hub": "agent_web",
+            "Buffy": "buffy_web",
+            "buffy": "buffy_web",
+            "buffy_web": "buffy_web",
         }
         if not t or t.lower() == "active":
             active_key = self.app._get_active_chat_tab_key() if hasattr(self.app, "_get_active_chat_tab_key") else ""
@@ -1025,6 +1387,7 @@ class CockpitBridge:
             "claude_web": "🟠 Claude Web",
             "gemini_web": "✨ Gemini Web",
             "mammouth_web": "💬 Mammouth AI Web",
+            "buffy_web": "Buffy",
         }
         br = None
         if resolved in target_to_tab and hasattr(self.app, "_switch_to_chat_tab"):
@@ -1111,6 +1474,377 @@ class CockpitBridge:
             source="cockpit_dispatch",
         )
 
+    # ------------------------------------------------------------------
+    # Workspace agent chat + manager figure
+    # ------------------------------------------------------------------
+
+    def _build_workspace_chat(
+        self,
+        cfg: dict[str, Any],
+        tab_states: list[dict[str, Any]] | None,
+        tasks: list[dict[str, Any]] | None,
+    ) -> dict[str, Any]:
+        agents = _workspace_agents_from_cfg(cfg, self.app)
+        runtime = _merge_agent_runtime(agents, tab_states)
+        manager = _pick_workspace_manager(agents, cfg)
+        manager_state = _build_manager_state(manager, cfg, tab_states, tasks)
+        ws_cfg = cfg.get("workspace_ui") if isinstance(cfg.get("workspace_ui"), dict) else {}
+        figures = normalize_figure_flags(ws_cfg)
+        try:
+            from modules.tasks_kanban import normalize_done_retention_days
+
+            retention_days = normalize_done_retention_days(ws_cfg.get("done_retention_days"))
+        except Exception:
+            retention_days = 30
+        return {
+            "agents": runtime,
+            "manager": manager_state,
+            "selected": str(ws_cfg.get("selected_agent") or ""),
+            "figures": figures,
+            "done_retention_days": retention_days,
+            "tab_control_enabled": bool(((cfg.get("modules") or {}).get("tab_control") or {}).get("enabled", False)),
+            "active_agent_target": _active_workspace_target(agents, cfg),
+        }
+
+    def _workspace_chat_runtime_info(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        tab_states: list[dict[str, Any]] = []
+        try:
+            from modules.tab_control import get_hub as get_tab_hub
+
+            thub = get_tab_hub()
+            if thub.host is not None:
+                tab_states = thub.tabs_list().get("tabs", [])
+        except Exception:
+            tab_states = []
+        try:
+            from modules.tasks_kanban import task_list
+
+            tasks_raw = task_list(limit=200)
+        except Exception:
+            tasks_raw = []
+        return self._build_workspace_chat(cfg, tab_states, tasks_raw)
+
+    def _normalize_workspace_target(self, raw: Any) -> str | None:
+        target = str(raw or "").strip().lower()
+        if not target or target in ("active", "manager"):
+            target = "agent_web"
+        cfg = self._cfg()
+        agents = _workspace_agents_from_cfg(cfg, self.app)
+        if target == "agent_web":
+            active = _active_workspace_target(agents, cfg)
+            return active or None
+        for agent in agents:
+            if target in (agent["target"].lower(), agent["id"].lower(), agent["label"].lower()):
+                return agent["target"]
+        return None
+
+    def _ensure_workspace_chat_tab(self, target: str) -> tuple[bool, str]:
+        app = self.app
+        prepare = getattr(app, "_prepare_workspace_chat_tab", None)
+        if callable(prepare):
+            try:
+                ok, err = prepare(target)
+                return bool(ok), str(err or "")
+            except Exception as ex:
+                return False, f"The chat tab could not be opened ({type(ex).__name__})."
+        frame = None
+        if target == "buffy_web":
+            getter = getattr(app, "_get_builtin_web_app_browser", None)
+            if callable(getter):
+                frame = getter("Buffy", create=True)
+        elif target.startswith("agent_web:"):
+            aid = target.split(":", 1)[1]
+            getter = getattr(app, "_get_agent_hub_browser", None)
+            if callable(getter):
+                frame = getter(aid, create=True)
+        if frame is None:
+            return False, "The chat tab is not available."
+        wire = getattr(app, "_wire_tab_bridge", None)
+        if callable(wire):
+            wire(frame, target)
+        if hasattr(frame, "ensure_initialized") and not getattr(frame, "is_embedded", False):
+            try:
+                frame.ensure_initialized()
+            except Exception as ex:
+                return False, f"The chat tab could not start ({type(ex).__name__})."
+        if not getattr(frame, "is_embedded", False):
+            return False, "The embedded browser could not be initialized."
+        return True, ""
+
+    def _ws_reader_state(self, target: str) -> dict[str, Any]:
+        state = self._ws_readers.get(target)
+        if state is None:
+            state = {"latest": None, "reading": False, "started": 0.0, "finished": 0.0, "thread": None}
+            self._ws_readers[target] = state
+        return state
+
+    def _start_ws_reader(self, target: str) -> dict[str, Any]:
+        state = self._ws_reader_state(target)
+        now = time.monotonic()
+        if state["reading"]:
+            return state
+        if state["finished"] and (now - state["finished"]) < 0.75:
+            return state
+        state["reading"] = True
+        state["started"] = now
+
+        def _work() -> None:
+            try:
+                from modules.tab_control import get_hub as get_tab_hub
+
+                res = get_tab_hub().tab_transcript(target, last_n=14)
+            except Exception as ex:
+                res = {
+                    "status": "error",
+                    "error_code": "read_failed",
+                    "error": f"Could not read the chat: {type(ex).__name__}.",
+                    "target": target,
+                }
+            if isinstance(res, dict):
+                res["fetched_at"] = int(time.time())
+            state["latest"] = res
+            state["finished"] = time.monotonic()
+            state["reading"] = False
+
+        thread = threading.Thread(target=_work, daemon=True, name=f"WorkspaceChatRead-{target}")
+        state["thread"] = thread
+        thread.start()
+        return state
+
+    def _act_workspace_chat_read(self, params: dict[str, Any]) -> dict[str, Any]:
+        cfg = self._cfg()
+        target = self._normalize_workspace_target(params.get("target"))
+        runtime = self._workspace_chat_runtime_info(cfg)
+        if not target:
+            return {
+                "target": "",
+                "reading": False,
+                "chat": {"status": "error", "error_code": "unknown_target", "error": "This agent chat is not available."},
+                "workspace_chat": runtime,
+            }
+        tab_control_on = bool(((cfg.get("modules") or {}).get("tab_control") or {}).get("enabled", False))
+        if not tab_control_on:
+            return {
+                "target": target,
+                "reading": False,
+                "chat": {
+                    "status": "error",
+                    "error_code": "tab_control_disabled",
+                    "error": "Chat Tab Control is off. Turn it on in Tools to show live chat here.",
+                    "target": target,
+                },
+                "workspace_chat": runtime,
+            }
+        ok, err = self._ensure_workspace_chat_tab(target)
+        if not ok:
+            return {
+                "target": target,
+                "reading": False,
+                "chat": {"status": "error", "error_code": "tab_unavailable", "error": err or "The chat tab is not available.", "target": target, "needs_reload": True, "hint": workspace_chat_reload_hint(target, "tab_unavailable")},
+                "workspace_chat": runtime,
+            }
+        cleared = ""
+        try:
+            from modules.tab_control import get_hub as get_tab_hub
+
+            healed = get_tab_hub().heal_tab(target, force=False, reload=False) or {}
+            cleared = str(healed.get("cleared") or "")
+        except Exception:
+            cleared = ""
+        state = self._start_ws_reader(target)
+        chat = state["latest"]
+        if not isinstance(chat, dict):
+            chat = {"status": "pending", "target": target, "detail": "Connecting to the chat tab…"}
+        chat = dict(chat)
+        code = str(chat.get("error_code") or "")
+        if code in _WORKSPACE_RELOAD_CODES:
+            chat["needs_reload"] = True
+            chat["hint"] = workspace_chat_reload_hint(target, code)
+        elif cleared and chat.get("status") not in ("ok", "success"):
+            chat["needs_reload"] = True
+            chat["hint"] = workspace_chat_reload_hint(target, "stale_in_flight")
+        if cleared:
+            chat["stale_cleared"] = cleared
+        return {
+            "target": target,
+            "reading": bool(state["reading"]),
+            "chat": chat,
+            "workspace_chat": runtime,
+        }
+
+    def _act_workspace_chat_send(self, params: dict[str, Any]) -> dict[str, Any]:
+        cfg = self._cfg()
+        target = self._normalize_workspace_target(params.get("target"))
+        if not target:
+            raise ValueError("This agent chat is not available.")
+        prompt = str(params.get("prompt") or "").strip()
+        if not prompt:
+            raise ValueError("Message is empty.")
+        if len(prompt) > 32000:
+            raise ValueError("Message is too long.")
+        tab_control_on = bool(((cfg.get("modules") or {}).get("tab_control") or {}).get("enabled", False))
+        if not tab_control_on:
+            res = self._dispatch_to_chat_window(target=target, prompt=prompt, source="workspace_chat")
+            res["workspace_chat"] = self._workspace_chat_runtime_info(cfg)
+            return res
+        ok, err = self._ensure_workspace_chat_tab(target)
+        if not ok:
+            raise ValueError(err or "The chat tab is not available.")
+        from modules.tab_control import get_hub as get_tab_hub
+
+        hub = get_tab_hub()
+        try:
+            hub.heal_tab(target, force=False, reload=False)
+        except Exception:
+            pass
+        runtime = self._workspace_chat_runtime_info(cfg)
+        latest = self._ws_reader_state(target).get("latest")
+        if isinstance(latest, dict):
+            code = str(latest.get("error_code") or "")
+            fresh = (int(time.time()) - int(latest.get("fetched_at") or 0)) < 120
+            if fresh and code in _WORKSPACE_RELOAD_CODES and code not in _WORKSPACE_AUTO_RECOVER_CODES:
+                return {
+                    "sent": False, "queued": False, "needs_reload": True, "error_code": code,
+                    "hint": workspace_chat_reload_hint(target, code), "target": target,
+                    "workspace_chat": runtime,
+                }
+        try:
+            tabs = hub.tabs_list().get("tabs", [])
+        except Exception:
+            tabs = []
+        for tab in tabs:
+            if isinstance(tab, dict) and tab.get("target") == target and tab.get("state") == "error":
+                code = str(tab.get("detail") or "")
+                if code in _WORKSPACE_RELOAD_CODES and code not in _WORKSPACE_AUTO_RECOVER_CODES:
+                    return {
+                        "sent": False, "queued": False, "needs_reload": True, "error_code": code,
+                        "hint": workspace_chat_reload_hint(target, code), "target": target,
+                        "workspace_chat": runtime,
+                    }
+        def _send_once():
+            try:
+                return hub.tab_send(target, prompt, wait=False, switch_tab=False, origin="workspace_chat")
+            except TypeError:
+                return hub.tab_send(target, prompt, wait=False, switch_tab=False)
+
+        res = _send_once()
+        auto_recovered = False
+        if res.get("status") == "error":
+            code = str(res.get("error_code") or "")
+            recover = getattr(hub, "auto_recover_tab", None)
+            # Only states where this fresh prompt was NOT handed to the page may reload and retry once.
+            if (code in _WORKSPACE_AUTO_RECOVER_CODES and callable(recover)
+                    and res.get("delivery") in (None, "", "not_sent")):
+                try:
+                    rec = recover(target) or {}
+                except Exception:
+                    rec = {}
+                if rec.get("status") == "success" and rec.get("reloaded"):
+                    res = _send_once()
+                    auto_recovered = res.get("status") != "error"
+                    if res.get("status") == "error":
+                        code = str(res.get("error_code") or code)
+        if res.get("status") == "error":
+            code = str(res.get("error_code") or "")
+            if code in _WORKSPACE_RELOAD_CODES:
+                return {
+                    "sent": False, "queued": False, "needs_reload": True, "error_code": code,
+                    "hint": workspace_chat_reload_hint(target, code), "target": target,
+                    "workspace_chat": runtime,
+                }
+            raise ValueError(str(res.get("error") or res.get("error_code") or "Could not send the message."))
+        runtime = self._workspace_chat_runtime_info(cfg)
+        out = {
+            "sent": True,
+            "queued": bool(res.get("queued")),
+            "queue_position": int(res.get("queue_position") or 0),
+            "mode": "tab_control",
+            "target": target,
+            "request_id": str(res.get("request_id") or ""),
+            "workspace_chat": runtime,
+        }
+        if auto_recovered:
+            out["auto_recovered"] = True
+            state = self._ws_reader_state(target)
+            state["latest"] = None
+            state["finished"] = 0.0
+        return out
+
+    def _act_workspace_chat_open(self, params: dict[str, Any]) -> dict[str, Any]:
+        target = self._normalize_workspace_target(params.get("target"))
+        if not target:
+            raise ValueError("This agent chat is not available.")
+        app = self.app
+        if target == "buffy_web":
+            if hasattr(app, "_select_nav_tab"):
+                app._select_nav_tab("Buffy")
+        elif target.startswith("agent_web:"):
+            aid = target.split(":", 1)[1]
+            if hasattr(app, "_open_agent_hub_sidebar_app"):
+                app._open_agent_hub_sidebar_app(aid)
+            elif hasattr(app, "_switch_to_agent_hub_tab"):
+                app._switch_to_agent_hub_tab(aid)
+        return {"target": target, "state": self.build_state_snapshot()}
+
+    def _act_workspace_chat_reload(self, params: dict[str, Any]) -> dict[str, Any]:
+        cfg = self._cfg()
+        target = self._normalize_workspace_target(params.get("target"))
+        if not target:
+            raise ValueError("This agent chat is not available.")
+        from modules.tab_control import get_hub as get_tab_hub
+
+        res: dict[str, Any] = {}
+        try:
+            res = get_tab_hub().heal_tab(target, force=True, reload=True) or {}
+        except Exception as ex:
+            raise ValueError(f"The tab could not be reloaded ({type(ex).__name__}).")
+        if res.get("status") == "error":
+            raise ValueError(str(res.get("error") or "The tab could not be reloaded."))
+        state = self._ws_reader_state(target)
+        state["latest"] = None
+        state["reading"] = False
+        state["started"] = 0.0
+        state["finished"] = 0.0
+        state["thread"] = None
+        ok, err = self._ensure_workspace_chat_tab(target)
+        return {
+            "reloaded": bool(res.get("reloaded")),
+            "cleared": str(res.get("cleared") or ""),
+            "target": target,
+            "ok": bool(ok),
+            "error": err,
+            "workspace_chat": self._workspace_chat_runtime_info(cfg),
+        }
+
+    def _act_workspace_ui_save(self, params: dict[str, Any]) -> dict[str, Any]:
+        cfg = self._cfg()
+        ws_cfg = cfg.setdefault("workspace_ui", {})
+        if not isinstance(ws_cfg, dict):
+            ws_cfg = {}
+            cfg["workspace_ui"] = ws_cfg
+        if "selected_agent" in params:
+            raw = str(params.get("selected_agent") or "").strip()
+            ws_cfg["selected_agent"] = (self._normalize_workspace_target(raw) or "") if raw else ""
+        flags = normalize_figure_flags(ws_cfg)
+        if isinstance(params.get("figures"), dict):
+            for key, value in params["figures"].items():
+                if key in flags:
+                    flags[key] = bool(value)
+        figure = str(params.get("figure") or "").strip().lower()
+        if figure in flags and "visible" in params:
+            flags[figure] = bool(params["visible"])
+        ws_cfg["figures"] = flags
+        if "done_retention_days" in params:
+            from modules.tasks_kanban import normalize_done_retention_days
+
+            ws_cfg["done_retention_days"] = normalize_done_retention_days(params.get("done_retention_days"))
+        ws_cfg.pop("manager_figure", None)
+        save_config(cfg)
+        app = self.app
+        if isinstance(getattr(app, "config_data", None), dict):
+            app.config_data["workspace_ui"] = dict(ws_cfg)
+        return {"workspace_chat": self._workspace_chat_runtime_info(cfg), "state": self.build_state_snapshot()}
+
     def _act_kanban_cleanup_preview(self, params: dict[str, Any]) -> dict[str, Any]:
         from modules.tasks_kanban import preview_completed_cleanup
         days = int(params.get("days", 30))
@@ -1169,6 +1903,44 @@ class CockpitBridge:
         from modules.memory import memory_delete_clean
         msg = memory_delete_clean(str(params.get("key") or "").strip())
         return {"message": msg, "state": self.build_state_snapshot()}
+
+    def _act_core_memory_save(self, params: dict[str, Any]) -> dict[str, Any]:
+        from modules.memory import core_memory_update
+        slot = str(params.get("slot") or "memory").strip().lower()
+        res = core_memory_update(slot, str(params.get("content") or ""), mode="replace")
+        if res.get("status") != "saved":
+            raise ValueError(str(res.get("error") or "Could not save core memory."))
+        return {"result": res, "state": self.build_state_snapshot()}
+
+    def _act_skill_save(self, params: dict[str, Any]) -> dict[str, Any]:
+        from modules import skills_store
+        res = skills_store.skill_save(
+            name=str(params.get("name") or "").strip(),
+            description=str(params.get("description") or "").strip(),
+            body=str(params.get("body") or ""),
+            slug=str(params.get("slug") or "").strip(),
+            tags=str(params.get("tags") or "").strip(),
+            triggers=str(params.get("triggers") or "").strip(),
+            source_agent=str(params.get("source_agent") or "user").strip(),
+        )
+        if res.get("status") != "saved":
+            raise ValueError(str(res.get("error") or "Could not save skill."))
+        return {"result": res, "state": self.build_state_snapshot()}
+
+    def _act_skill_delete(self, params: dict[str, Any]) -> dict[str, Any]:
+        from modules import skills_store
+        res = skills_store.skill_delete(str(params.get("slug") or "").strip())
+        if res.get("status") != "deleted":
+            raise ValueError(str(res.get("error") or "Could not delete skill."))
+        return {"result": res, "state": self.build_state_snapshot()}
+
+    def _act_skills_open_folder(self, _params: dict[str, Any]) -> dict[str, Any]:
+        from modules import skills_store
+        folder = skills_store.resolve_skills_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            os.startfile(str(folder))
+        return {"opened": str(folder)}
 
     def _act_prompt_copy(self, params: dict[str, Any]) -> dict[str, Any]:
         text = str(params.get("prompt") or "")
@@ -1272,6 +2044,94 @@ class CockpitBridge:
         if hasattr(self.app, "_check_updates_async"):
             self.app._check_updates_async(manual=True)
         return {"started": True}
+
+    # ------------------------------------------------------------------
+    # ComfyUI workspace link + auto-discovery
+    # ------------------------------------------------------------------
+
+    def _comfyui_state(
+        self,
+        cfg: dict[str, Any],
+        *,
+        force: bool = False,
+        discover: bool = True,
+        save: bool = True,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        from modules import comfyui as comfyui_mod
+
+        kwargs: dict[str, Any] = {"force": force, "discover": discover, "save": save}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        res = comfyui_mod.check_comfyui(cfg, **kwargs)
+        if res.get("changed") and res.get("saved"):
+            app = self.app
+            if isinstance(getattr(app, "config_data", None), dict):
+                section = app.config_data.setdefault("comfyui", {})
+                if isinstance(section, dict):
+                    section["url"] = str(res.get("url") or "")
+            log = getattr(app, "_log", None)
+            if callable(log):
+                try:
+                    log(f"[COMFYUI] {res.get('status_text', '')} (saved comfyui.url)")
+                except Exception:
+                    pass
+        return res
+
+    def _act_comfyui_check(self, params: dict[str, Any]) -> dict[str, Any]:
+        cfg = self._cfg()
+        res = self._comfyui_state(cfg, force=bool(params.get("force", True)), discover=True)
+        return {"comfyui": res, "state": self.build_state_snapshot()}
+
+    def _act_comfyui_open(self, params: dict[str, Any]) -> dict[str, Any]:
+        cfg = self._cfg()
+        res = self._comfyui_state(cfg, force=bool(params.get("force", False)), discover=True)
+        url = str(res.get("url") or "")
+        if not url.lower().startswith(("http://", "https://")):
+            raise ValueError("ComfyUI URL is not a valid http(s) address.")
+        webbrowser.open_new_tab(url)
+        log = getattr(self.app, "_log", None)
+        if callable(log):
+            try:
+                log(f"[COMFYUI] Opened {url} ({'online' if res.get('online') else 'offline'})")
+            except Exception:
+                pass
+        return {
+            "opened": url,
+            "online": bool(res.get("online")),
+            "comfyui": res,
+            "state": self.build_state_snapshot(),
+        }
+
+    def start_comfyui_discovery_async(self) -> None:
+        """Probe ComfyUI in the background on app startup (skipped in test isolation)."""
+        if os.environ.get("DEFROSTR_TEST_ISOLATION") == "1":
+            return
+        thread = threading.Thread(
+            target=self._comfyui_startup_check,
+            daemon=True,
+            name="ComfyUIDiscovery",
+        )
+        thread.start()
+
+    def _comfyui_startup_check(self) -> None:
+        try:
+            cfg = self._cfg()
+            res = self._comfyui_state(cfg, force=True, discover=True)
+            log = getattr(self.app, "_log", None)
+            if callable(log):
+                try:
+                    log(f"[COMFYUI] {res.get('status_text', '')}")
+                except Exception:
+                    pass
+            push = getattr(self.app, "_push_modern_state", None)
+            if callable(push):
+                try:
+                    push()
+                except Exception:
+                    pass
+        except Exception as ex:
+            logger.debug("ComfyUI startup discovery failed: %s", ex)
 
     def _act_open_quickstart(self, _params: dict[str, Any]) -> dict[str, Any]:
         cand = Path(getattr(sys, "_MEIPASS", _BASE_DIR)) / "assets" / "DEFROSTR_QUICKSTART.md"

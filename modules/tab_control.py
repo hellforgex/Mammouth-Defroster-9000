@@ -16,7 +16,8 @@ Flow per prompt (one in-flight prompt per tab, further prompts wait in a per-tab
 Every outbound operation is bound to the page document (document id) and the host's navigation generation,
 checked on the UI thread right before the side effect, and carries a deadline that starts at enqueue.
 A request reports `delivery`: not_sent | possibly_sent | confirmed_sent. An ambiguous submission fences the tab
-(no automatic retry) until tab_read reconciles it.
+(no automatic retry). The fence is reconciled automatically on navigation, on a new page document, or by reading
+the live page before the next prompt; a stale fence never requires a manual tab_read or reload.
 
 Everything a page reports is untrusted data: text is size-capped, control characters are removed, it is
 never executed or interpreted here, and every result marks it as tab output.
@@ -35,7 +36,7 @@ from collections import OrderedDict
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
-FIXED_TARGETS: tuple[str, ...] = ("chatgpt_web", "claude_web", "gemini_web", "mammouth_web")
+FIXED_TARGETS: tuple[str, ...] = ("chatgpt_web", "claude_web", "gemini_web", "mammouth_web", "buffy_web")
 AGENT_TARGET = "agent_web"
 
 MAX_PROMPT_CHARS = 32_000
@@ -54,6 +55,12 @@ READY_TIMEOUT_S = 30.0
 BUSY_WAIT_S = 30.0
 STEP_TIMEOUT_S = 15.0
 READ_TIMEOUT_S = 10.0
+STALE_IN_FLIGHT_S = 600.0
+STALE_BUSY_S = 300.0
+CHECKUP_INTERVAL_S = 300.0       # after 300 s without an answer, re-check and keep a working agent running
+CHECKUP_BLOCKED_INTERVAL_S = 15.0  # while waiting for the user's confirmation/approval, re-check often
+CHECKUP_CONFIRM_DELAY_S = 2.0    # short grace before a 'stopped' verdict is final
+CHECKUP_ACTIVITY_FRESH_S = 90.0  # recent page activity means the agent is still working
 
 TAB_STATES = ("not_logged_in", "idle", "busy", "error", "unknown")
 REQUEST_FINAL = ("done", "error", "timeout")
@@ -90,6 +97,9 @@ class TabHost(Protocol):
 
     def current_url(self, target: str) -> str:
         """URL currently loaded in the tab ('' if unknown)."""
+
+    def reload_tab(self, target: str) -> bool:
+        """Reload the tab page to recover from a hung or unreadable page (optional)."""
 
 
 # ---------------------------------------------------------------------------
@@ -215,8 +225,35 @@ def _error(code: str, message: str, **extra: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 DELIVERY_STATES = ("not_sent", "possibly_sent", "confirmed_sent")
-_BRIDGE_EVENTS = ("ready", "state", "prepared", "submitted", "started", "done", "error", "snapshot", "rejected", "aborted")
-_RID_EVENTS = ("prepared", "submitted", "started", "done", "error", "snapshot", "rejected", "aborted")
+_BRIDGE_EVENTS = ("ready", "state", "prepared", "submitted", "started", "blocked", "resumed", "done", "error", "snapshot", "connector", "rejected", "aborted")
+_RID_EVENTS = ("prepared", "submitted", "started", "blocked", "resumed", "done", "error", "snapshot", "connector", "rejected", "aborted")
+
+_INLINE_APPROVAL_PROMPT_RE = re.compile(
+    r"(?:"
+    r"erlauben\s*,\s*.{1,160}\s+zu\s+verwenden\s*\?"
+    r"|wähle aus,\s*ob\s+.{1,60}\s+in dieser app"
+    r"|überprüfe die berechtigungen"
+    r"|choose whether\s+.{1,60}\s+can (?:take actions|use|access)"
+    r"|review (?:the )?permissions"
+    r"|allow\s+.{1,80}\s+to (?:use|run|call|execute)\s+.{1,120}\?"
+    r")",
+    re.IGNORECASE | re.DOTALL,
+)
+_INLINE_APPROVAL_CHOICE_RE = re.compile(
+    r"(?:"
+    r"(?:einmal zulassen|immer zulassen|nicht zulassen)"
+    r"|(?:allow once|always allow|don't allow|do not allow)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_inline_approval_text(text: Any) -> bool:
+    """True when an assistant turn text is itself an inline MCP/tool-approval card (DE/EN)."""
+    raw = str(text or "").strip()
+    if not raw or len(raw) > 1200:
+        return False
+    return bool(_INLINE_APPROVAL_PROMPT_RE.search(raw) and _INLINE_APPROVAL_CHOICE_RE.search(raw))
 _DOC_ID_RE = re.compile(r"^[a-f0-9]{8,32}$")
 _EVENT_RID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
 MAX_INBOX_EVENTS = 64
@@ -225,12 +262,14 @@ MAX_SNAPSHOT_MESSAGES = MAX_READ_MESSAGES
 
 
 class TabRequest:
-    def __init__(self, request_id: str, target: str, prompt: str, timeout_s: float, switch_tab: bool):
+    def __init__(self, request_id: str, target: str, prompt: str, timeout_s: float, switch_tab: bool, origin: str = ""):
         self.id = request_id
         self.target = target
         self.prompt = prompt
         self.timeout_s = timeout_s
         self.switch_tab = switch_tab
+        self.origin = str(origin or "")
+        self._recovered = False
         self.status = "queued"  # queued | sending | waiting | done | error | timeout
         # not_sent: nothing reached the page's send control; possibly_sent: a submit was handed to the page
         # but not confirmed (do NOT retry blindly); confirmed_sent: the page showed the prompt as sent.
@@ -245,6 +284,12 @@ class TabRequest:
         self.cancelled = threading.Event()
         self.finished_at: float | None = None
         self.done = threading.Event()
+        self.checkups = 0            # completed checkup cycles after the initial wait deadline
+        self.checkup_result = ""     # working | blocked | done | stopped | hung | navigated
+        self.keep_alive = False      # True once a checkup confirmed the agent is still working or blocked
+        self.blocked = False         # True while the page waits for the user's confirmation/approval
+        self.last_said = ""          # short snippet of what the tab last said (checkup notice)
+        self._checkup_answer = ""
 
     def finish(self, status: str, error_code: str = "", error: str = "", answer: dict[str, Any] | None = None):
         if self.done.is_set():
@@ -265,6 +310,9 @@ class TabRequest:
             "state": self.status,
             "delivery": self.delivery,
         }
+        if self.checkups:
+            out["checkups"] = self.checkups
+            out["checkup_result"] = self.checkup_result
         if self.status == "done":
             out["status"] = "success"
             out["answer"] = self.answer
@@ -305,6 +353,13 @@ class TabChannel:
         self._active_rids: set[str] = set()
         self._worker: threading.Thread | None = None
         self._worker_lock = threading.Lock()
+        self._state_since: float | None = None
+
+    def _set_state_locked(self, state: str, detail: str = ""):
+        if state != self.state:
+            self._state_since = time.time()
+        self.state = state
+        self.detail = detail
 
     # ---- navigation / lifecycle -------------------------------------------
     def invalidate(self, reason: str = "navigated"):
@@ -317,6 +372,8 @@ class TabChannel:
             if self.state != "not_logged_in":
                 self.state = "unknown"
             self.detail = reason
+            # A new document cannot carry the old document's ambiguous submission.
+            self.fenced = ""
             self._inbox.clear()
             self._cond.notify_all()
 
@@ -346,6 +403,7 @@ class TabChannel:
                 # A new document announces itself; the previous document's state is void.
                 if doc != self.doc_id:
                     self._inbox.clear()
+                    self.fenced = ""
                 self.doc_id = doc
             elif doc != self.doc_id:
                 # A state answer (reply to a ping) may announce the document when its 'ready' was missed.
@@ -359,11 +417,11 @@ class TabChannel:
                 login = bool(event.get("login"))
                 self.composer = bool(event.get("composer"))
                 if login:
-                    self.state, self.detail = "not_logged_in", "The tab shows a sign-in page."
+                    self._set_state_locked("not_logged_in", "The tab shows a sign-in page.")
                 elif busy:
-                    self.state, self.detail = "busy", ""
+                    self._set_state_locked("busy", "")
                 else:
-                    self.state, self.detail = "idle", ""
+                    self._set_state_locked("idle", "")
                 if "title" in event:
                     self.title = _sanitize_short(event.get("title"))
                 if "url" in event:
@@ -378,12 +436,11 @@ class TabChannel:
                 self._inbox[(rid, ev)] = event
                 self.last_activity = now
                 if ev == "started":
-                    self.state = "busy"
+                    self._set_state_locked("busy")
                 elif ev == "done":
-                    self.state = "idle"
+                    self._set_state_locked("idle")
                 elif ev == "error":
-                    self.state = "error"
-                    self.detail = _sanitize_short(event.get("reason"))
+                    self._set_state_locked("error", _sanitize_short(event.get("reason")))
             self._cond.notify_all()
 
     def wait_event(self, rid: str, names: tuple[str, ...], timeout: float, epoch: int | None = None) -> dict[str, Any] | None:
@@ -427,11 +484,19 @@ class TabChannel:
         self.last_request = req
         self._queue.put(req)
         with self._worker_lock:
-            if self._worker is None or not self._worker.is_alive():
-                self._worker = threading.Thread(
-                    target=self._run, daemon=True, name=f"TabControl-{self.target}"
-                )
-                self._worker.start()
+            self._start_worker_locked()
+
+    def _start_worker_locked(self):
+        if self._worker is None or not self._worker.is_alive():
+            self._worker = threading.Thread(
+                target=self._run, daemon=True, name=f"TabControl-{self.target}"
+            )
+            self._worker.start()
+
+    def retire_worker(self):
+        """Let a new send start a fresh worker after a stuck request was cleared."""
+        with self._worker_lock:
+            self._worker = None
 
     def _run(self):
         while True:
@@ -450,20 +515,79 @@ class TabChannel:
                 if not req.done.is_set():
                     req.finish("error", "internal_error", f"Tab control error: {type(ex).__name__}")
             finally:
-                self.hub._notify_task("finished", req)
-                self.current = None
+                if not getattr(req, "_recovered", False):
+                    self.hub._notify_task("finished", req)
+                if self.current is req:
+                    self.current = None
                 self.drop_events(req.id)
+                if getattr(req, "_recovered", False):
+                    with self._worker_lock:
+                        if self._worker is threading.current_thread():
+                            self._worker = None
+                        if not self._queue.empty():
+                            self._start_worker_locked()
+                    return
+
+    def stale_reason(self) -> str:
+        """Return why this channel looks stuck, or '' when it is healthy."""
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        with self._cond:
+            cur = self.current
+            if cur is not None and not cur.keep_alive and (now_mono - cur.created_mono) > STALE_IN_FLIGHT_S:
+                return "in_flight"
+            if self.state == "busy" and self.current is None and self.last_activity and (now_wall - self.last_activity) > STALE_BUSY_S:
+                return "busy"
+        return ""
+
+    def heal_stale(self, force: bool = False) -> dict[str, Any] | None:
+        """Clear a stuck in-flight request or orphaned busy state so the chat can recover."""
+        with self._cond:
+            reason = self.stale_reason()
+            if force and (self.current is not None or self.state in ("busy", "error")):
+                reason = reason or "forced"
+            if not reason:
+                return None
+            req = self.current
+            if req is not None:
+                req._recovered = True
+                if not req.done.is_set():
+                    req.finish(
+                        "error", "stale_in_flight",
+                        f"Tab '{self.target}' was stuck in flight and its stale state was cleared. Reload the tab if the page does not answer.",
+                    )
+                self.current = None
+            self.fenced = ""
+            if self.state in ("busy", "error", "unknown"):
+                self._set_state_locked("idle", "Recovered stale tab state")
+            self.last_activity = time.time()
+            self._inbox.clear()
+            self._cond.notify_all()
+            return {"reason": reason, "request": req, "request_id": req.id if req is not None else ""}
 
     def snapshot(self) -> dict[str, Any]:
-        return {
-            "state": self.state,
-            "detail": self.detail,
-            "title": self.title,
-            "last_activity": self.last_activity,
-            "queued": self._queue.qsize(),
-            "in_flight": self.current.id if self.current is not None else None,
-            "fenced": self.fenced,
-        }
+        with self._cond:
+            out = {
+                "state": self.state,
+                "detail": self.detail,
+                "title": self.title,
+                "last_activity": self.last_activity,
+                "queued": self._queue.qsize(),
+                "in_flight": self.current.id if self.current is not None else None,
+                "fenced": self.fenced,
+            }
+            if self.current is not None:
+                age = int(max(0.0, time.monotonic() - self.current.created_mono))
+                if age >= STALE_IN_FLIGHT_S and not self.current.keep_alive:
+                    out["stale_in_flight"] = True
+                    out["in_flight_age_s"] = age
+                out["blocked"] = bool(self.current.blocked)
+                if self.current.checkups:
+                    out["checkups"] = int(self.current.checkups)
+                    out["checkup_alive"] = bool(self.current.keep_alive)
+            elif self.state == "busy" and self.last_activity and (time.time() - self.last_activity) >= STALE_BUSY_S:
+                out["stale_busy"] = True
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -568,6 +692,254 @@ class TabControlHub:
             return False
         return True
 
+    def _heal_channel(self, target: str, force: bool = False) -> dict[str, Any]:
+        with self._lock:
+            ch = self._channels.get(target)
+        if ch is None:
+            return {"cleared": "", "request_id": ""}
+        rec = ch.heal_stale(force=force)
+        if not rec:
+            return {"cleared": "", "request_id": ""}
+        req = rec.get("request")
+        if req is not None:
+            ch.retire_worker()
+            self._notify_task("finished", req)
+        return {"cleared": rec.get("reason", ""), "request_id": rec.get("request_id", "")}
+
+    def heal_tab(self, target: Any, force: bool = False, reload: bool = False) -> dict[str, Any]:
+        """Heal stale in-flight/busy state. With reload=True, also reload the page and reset the document binding."""
+        resolved, err = self._resolve(target)
+        if err:
+            return err
+        healed = self._heal_channel(resolved, force=bool(reload or force))
+        reloaded = False
+        if reload:
+            host = self._host
+            reloader = getattr(host, "reload_tab", None) if host is not None else None
+            if callable(reloader):
+                try:
+                    reloaded = bool(reloader(resolved))
+                except Exception:
+                    reloaded = False
+            ch = self.channel(resolved)
+            ch.invalidate("reloaded")
+            ch.unfence()
+            ch.retire_worker()
+            with ch._cond:
+                ch._set_state_locked("unknown", "Reloading tab" if reloaded else "Reload requested")
+                ch.last_activity = time.time()
+                ch._cond.notify_all()
+        return {
+            "status": "success",
+            "target": resolved,
+            "cleared": healed.get("cleared", ""),
+            "request_id": healed.get("request_id", ""),
+            "reloaded": reloaded,
+        }
+
+    # ---- automatic recovery / restore ------------------------------------
+    def reconcile_fence(self, target: Any) -> dict[str, Any]:
+        """Reconcile a stale fence by reading the live page once. Never resends the old prompt."""
+        resolved, err = self._resolve(target)
+        if err:
+            return err
+        with self._lock:
+            ch = self._channels.get(resolved)
+        if ch is None or not ch.fenced:
+            return {"status": "success", "target": resolved, "cleared": "", "fence_cleared": False}
+        host = self._host
+        if host is None:
+            return _error("no_host", NO_HOST_ERROR)
+        cleared = self._reconcile_channel_fence(resolved, ch, host)
+        if not cleared:
+            return {"status": "success", "target": resolved, "cleared": "", "fence_cleared": False}
+        return {"status": "success", "target": resolved, "cleared": "fence", "fence_cleared": True}
+
+    def _reconcile_channel_fence(self, resolved: str, ch: TabChannel, host: TabHost, *, allow_current: bool = False) -> bool:
+        """Ask the live page for a snapshot; a valid answer resolves the earlier ambiguous submission."""
+        if not ch.fenced:
+            return True
+        if not allow_current and ch.current is not None:
+            return False
+        if not ch.ready:
+            try:
+                host.bridge_command(resolved, {"op": "ping"})
+            except Exception:
+                pass
+            if not ch.wait_until(lambda: ch.ready, min(READY_TIMEOUT_S, 10.0)):
+                return False
+        if ch.state == "not_logged_in":
+            return False
+        epoch = ch.epoch
+        doc = ch.doc_id
+        if not doc:
+            # No page document is bound: nothing from the old submission can still be in flight there.
+            ch.unfence()
+            return True
+        try:
+            gen = host.nav_generation(resolved)
+        except Exception:
+            gen = None
+        rid = "recon-" + uuid.uuid4().hex
+        ch.expect(rid)
+        try:
+            sent = bool(host.bridge_command(resolved, {"op": "snapshot", "rid": rid, "n": 1, "doc": doc},
+                                            gen=gen, deadline=None))
+        except TypeError:
+            sent = False
+        except Exception:
+            sent = False
+        if not sent:
+            ch.drop_events(rid)
+            return False
+        evt = ch.wait_event(rid, ("snapshot",), READ_TIMEOUT_S, epoch)
+        ch.drop_events(rid)
+        if not isinstance(evt, dict) or evt.get("ev") == "rejected":
+            return False
+        if not allow_current and ch.current is not None:
+            return False
+        ch.unfence()
+        return True
+
+    def auto_recover_tab(self, target: Any) -> dict[str, Any]:
+        """Reload a tab that could not be reconciled, but only when no request is in flight. Never resends anything."""
+        resolved, err = self._resolve(target)
+        if err:
+            return err
+        with self._lock:
+            ch = self._channels.get(resolved)
+        if ch is not None and ch.current is not None:
+            return _error("tab_busy", f"Tab '{resolved}' is still handling a request; not reloading it automatically.",
+                          target=resolved)
+        healed = self._heal_channel(resolved)
+        reloaded = False
+        host = self._host
+        reloader = getattr(host, "reload_tab", None) if host is not None else None
+        if callable(reloader):
+            try:
+                reloaded = bool(reloader(resolved))
+            except Exception:
+                reloaded = False
+        ch = self.channel(resolved)
+        ch.invalidate("auto recovered")
+        ch.unfence()
+        ch.retire_worker()
+        with ch._cond:
+            ch._set_state_locked("unknown", "Reconnecting tab" if reloaded else "Reconnect requested")
+            ch.last_activity = time.time()
+            ch._cond.notify_all()
+        return {"status": "success", "target": resolved, "cleared": healed.get("cleared", ""), "reloaded": reloaded}
+
+    def restore_tabs(self, targets: Any, *, gemini_app_name: str = "", timeout_s: float = 12.0) -> dict[str, Any]:
+        """Reconnect configured agent tabs after startup without sending any chat prompt.
+
+        Tabs that were not open yet are initialized now (server + tunnel are already live); tabs that were
+        already open get one reload. Gemini additionally re-selects the saved DevMode app and syncs its schema.
+        """
+        host = self._host
+        if host is None:
+            return _error("no_host", NO_HOST_ERROR)
+        if isinstance(targets, str):
+            targets = [targets]
+        if not isinstance(targets, (list, tuple)):
+            return _error("missing_argument", "targets must be a list of tab targets.")
+        results: dict[str, Any] = {}
+        connector_app = ""
+        try:
+            opened_now = {str(item.get("target") or ""): bool(item.get("opened")) for item in (host.describe_tabs() or [])
+                          if isinstance(item, dict)}
+        except Exception:
+            opened_now = {}
+        for raw in targets:
+            clean, err = normalize_target(raw)
+            if clean is None:
+                results[str(raw)] = {"ok": False, "error": err}
+                continue
+            resolved, rerr = self._resolve(clean)
+            if rerr:
+                results[clean] = {"ok": False, "error": str(rerr.get("error") or rerr.get("error_code") or "unavailable")}
+                continue
+            ch = self.channel(resolved)
+            res: dict[str, Any] = {"ok": False, "ready": False, "reloaded": False, "state": ch.state}
+            if ch.current is None:
+                ch.unfence()
+            opened_before = bool(opened_now.get(resolved, False))
+            try:
+                ok, perr = host.prepare_tab(resolved, False, min(STEP_TIMEOUT_S, max(2.0, timeout_s)))
+            except Exception as ex:
+                ok, perr = False, f"{type(ex).__name__}"
+            if not ok:
+                res["error"] = perr or "The tab could not be opened."
+                results[resolved] = res
+                continue
+            if opened_before and ch.current is None:
+                reloader = getattr(host, "reload_tab", None)
+                reloaded = False
+                if callable(reloader):
+                    try:
+                        reloaded = bool(reloader(resolved))
+                    except Exception:
+                        reloaded = False
+                if reloaded:
+                    ch.invalidate("restored")
+                    ch.unfence()
+                res["reloaded"] = reloaded
+            if not ch.ready:
+                try:
+                    host.bridge_command(resolved, {"op": "ping"})
+                except Exception:
+                    pass
+                ch.wait_until(lambda: ch.ready, min(READY_TIMEOUT_S, max(2.0, timeout_s)))
+            res["ready"] = bool(ch.ready)
+            if ch.current is None:
+                ch.unfence()
+            res["state"] = ch.state
+            if not ch.ready:
+                res["error"] = "bridge_not_ready"
+                results[resolved] = res
+                continue
+            res["ok"] = True
+            if resolved == "gemini_web":
+                conn = self._request_connector(resolved, ch, host, gemini_app_name, timeout_s)
+                res["connector"] = conn
+                if isinstance(conn, dict) and conn.get("app"):
+                    connector_app = connector_app or str(conn.get("app"))
+            results[resolved] = res
+        ok_count = sum(1 for r in results.values() if isinstance(r, dict) and r.get("ok"))
+        return {"status": "success" if ok_count else "error", "results": results, "connector_app": connector_app}
+
+    def _request_connector(self, resolved: str, ch: TabChannel, host: TabHost,
+                           app_name: str, timeout_s: float) -> dict[str, Any]:
+        if not ch.doc_id:
+            return {"ok": False, "reason": "no_document"}
+        epoch = ch.epoch
+        try:
+            gen = host.nav_generation(resolved)
+        except Exception:
+            gen = None
+        rid = "conn-" + uuid.uuid4().hex
+        ch.expect(rid)
+        try:
+            sent = bool(host.bridge_command(resolved, {"op": "connector", "rid": rid, "doc": ch.doc_id,
+                                                    "app": str(app_name or "")[:80]}, gen=gen, deadline=None))
+        except Exception:
+            sent = False
+        if not sent:
+            ch.drop_events(rid)
+            return {"ok": False, "reason": "unreachable"}
+        evt = ch.wait_event(rid, ("connector",), max(2.0, min(float(timeout_s or 8.0), 10.0)), epoch)
+        ch.drop_events(rid)
+        if not isinstance(evt, dict):
+            return {"ok": False, "reason": "timeout"}
+        raw_actions = evt.get("action")
+        actions = raw_actions if isinstance(raw_actions, list) else ([raw_actions] if raw_actions else [])
+        return {
+            "ok": bool(evt.get("ok")),
+            "app": _sanitize_short(evt.get("app"), 80),
+            "action": [_sanitize_short(a, 40) for a in actions[:8]],
+            "reason": _sanitize_short(evt.get("reason"), 80),
+        }
+
     # ---- worker ----------------------------------------------------------
     def _process(self, ch: TabChannel, req: TabRequest):
         host = self._host
@@ -583,9 +955,10 @@ class TabControlHub:
             req.finish("timeout", "timeout", "The request expired before it was started; nothing was sent.")
             return
         if ch.fenced:
-            req.finish("error", "tab_fenced", f"Tab '{req.target}' has an unconfirmed earlier submission ({ch.fenced}). "
-                       "Call tab_read on it to reconcile before sending again.")
-            return
+            if not self._reconcile_channel_fence(req.target, ch, host, allow_current=True):
+                req.finish("error", "tab_fenced", f"Tab '{req.target}' has an unconfirmed earlier submission ({ch.fenced}). "
+                           "Call tab_read on it to reconcile before sending again.")
+                return
 
         req.status = "sending"
         self._notify_task("in_progress", req)
@@ -610,8 +983,18 @@ class TabControlHub:
             return
 
         if ch.state == "busy":
-            if not ch.wait_until(lambda: ch.state != "busy", min(BUSY_WAIT_S, max(0.0, remaining()))):
-                req.finish("error", "tab_busy", f"Tab '{req.target}' is still answering a previous prompt.")
+            # Wait in the per-tab queue until the page is free (or this request's deadline passes).
+            ch.wait_until(lambda: ch.state != "busy", max(0.0, remaining()))
+            if req.cancelled.is_set():
+                return
+            if ch.state == "not_logged_in":
+                req.finish("error", "not_logged_in", f"Tab '{req.target}' is not signed in. Sign in in the Defrostr window first.")
+                return
+            if ch.state == "busy":
+                if remaining() <= 0:
+                    req.finish("timeout", "timeout", f"Tab '{req.target}' stayed busy until the request expired; nothing was sent.")
+                else:
+                    req.finish("error", "tab_busy", f"Tab '{req.target}' is still answering a previous prompt.")
                 return
 
         # Everything below is bound to this document and navigation generation.
@@ -702,13 +1085,65 @@ class TabControlHub:
         ch.unfence()
 
         req.status = "waiting"
-        evt = ch.wait_event(req.id, ("done", "error"), max(0.0, remaining()), epoch)
-        if evt is None:
-            send_cmd({"op": "unwatch", "rid": req.id})
+        # The 300 s checkup loop applies to normal (>= DEFAULT_TIMEOUT_S) waits; shorter explicit waits keep their deadline.
+        checkup_on = req.timeout_s >= float(DEFAULT_TIMEOUT_S)
+        wait_names = ("done", "error", "blocked", "resumed")
+        while True:
+            evt = ch.wait_event(req.id, wait_names, max(0.0, remaining()), epoch)
+            if evt is not None:
+                ev_name = evt.get("ev")
+                if ev_name == "blocked" or (ev_name == "done" and is_inline_approval_text(evt.get("text"))):
+                    raw_text = evt.get("text")
+                    snippet = _sanitize_short(sanitize_text(raw_text, MAX_ANSWER_CHARS)[0] if isinstance(raw_text, str) else "", 200)
+                    if snippet:
+                        req.last_said = snippet
+                    req.blocked = True
+                    req.keep_alive = True
+                    req.checkup_result = "blocked"
+                    req.deadline = time.monotonic() + CHECKUP_BLOCKED_INTERVAL_S
+                    self._notify_task("blocked", req)
+                    continue
+                if ev_name == "resumed":
+                    if req.blocked:
+                        req.blocked = False
+                        req.keep_alive = True
+                        req.checkup_result = "working"
+                        req.deadline = time.monotonic() + CHECKUP_INTERVAL_S
+                        self._notify_task("in_progress", req)
+                    continue
+                break
             if navigated():
+                send_cmd({"op": "unwatch", "rid": req.id})
                 req.finish("error", "navigated", f"Tab '{req.target}' navigated away before the answer was complete. The prompt was sent.")
-            else:
+                return
+            if req.done.is_set():
+                return
+            if not checkup_on:
+                send_cmd({"op": "unwatch", "rid": req.id})
                 req.finish("timeout", "timeout", f"No complete answer from tab '{req.target}' within {int(req.timeout_s)} s. The prompt was sent.")
+                return
+            # No answer within the 300 s wait window: check whether the agent is still working instead of failing it.
+            outcome = self._run_checkup(ch, req, epoch, host, gen, doc)
+            if outcome == "cancelled":
+                return
+            if outcome == "working":
+                req.blocked = False
+                req.deadline = time.monotonic() + CHECKUP_INTERVAL_S
+                self._notify_task("checkup", req)
+                continue
+            if outcome == "blocked":
+                req.deadline = time.monotonic() + CHECKUP_BLOCKED_INTERVAL_S
+                self._notify_task("blocked", req)
+                continue
+            send_cmd({"op": "unwatch", "rid": req.id})
+            if outcome == "done":
+                req.finish("done", answer=tab_output(req._checkup_answer))
+            elif outcome == "navigated":
+                req.finish("error", "navigated", f"Tab '{req.target}' navigated away before the answer was complete. The prompt was sent.")
+            elif outcome == "hung":
+                req.finish("timeout", "timeout", f"Checkup timeout: tab '{req.target}' did not answer the checkup (tab looks hung). The prompt was sent. Reload the tab to recover.")
+            else:
+                req.finish("timeout", "timeout", f"Checkup timeout: tab '{req.target}' is no longer working and no answer arrived. The prompt was sent.")
             return
         if evt.get("ev") in ("error", "rejected"):
             reason = _sanitize_short(evt.get("reason")) or "page_error"
@@ -720,6 +1155,89 @@ class TabControlHub:
         if evt.get("title") is not None:
             ch.title = _sanitize_short(evt.get("title"))
         req.finish("done", answer=tab_output(evt.get("text")))
+
+    # ---- checkup loop ----------------------------------------------------
+    def _probe_checkup(self, ch: TabChannel, req: TabRequest, epoch: int, host: TabHost, gen: Any, doc: str) -> dict[str, Any] | None:
+        """Ask the page once for its live busy state, last text and new-answer flag (bounded by the read timeout)."""
+        rid = "chk-" + uuid.uuid4().hex
+        ch.expect(rid)
+        try:
+            sent = bool(host.bridge_command(req.target, {"op": "checkup", "rid": rid, "base_rid": req.id, "doc": doc}, gen=gen, deadline=None))
+        except Exception:
+            sent = False
+        if not sent:
+            ch.drop_events(rid)
+            return None
+        evt = ch.wait_event(rid, ("snapshot",), max(0.2, READ_TIMEOUT_S), epoch)
+        ch.drop_events(rid)
+        return evt
+
+    def _classify_checkup(self, ch: TabChannel, req: TabRequest, evt: dict[str, Any] | None, epoch: int) -> tuple[str, str]:
+        """Turn one checkup answer into working | blocked | done | stopped | hung | navigated."""
+        if ch.epoch != epoch:
+            return "navigated", ""
+        if not isinstance(evt, dict) or evt.get("ev") != "snapshot":
+            return "hung", ""
+        now = time.time()
+        busy = bool(evt.get("busy"))
+        new_answer = bool(evt.get("new_assistant"))
+        needs_confirmation = bool(evt.get("needs_confirmation"))
+        raw_text = evt.get("last_text")
+        text = sanitize_text(raw_text, MAX_ANSWER_CHARS)[0] if isinstance(raw_text, str) else ""
+        snippet = _sanitize_short(text, 200)
+        if snippet:
+            req.last_said = snippet
+        title = _sanitize_short(evt.get("title"))
+        with ch._cond:
+            if title:
+                ch.title = title
+            if busy:
+                ch._set_state_locked("busy", "")
+            elif ch.state == "busy":
+                ch._set_state_locked("idle", "")
+            ch.last_activity = now
+        if busy:
+            return "working", ""
+        if needs_confirmation or is_inline_approval_text(text):
+            return "blocked", ""
+        if new_answer and text.strip():
+            return "done", text
+        age_ms = evt.get("activity_age_ms")
+        if isinstance(age_ms, (int, float)) and not isinstance(age_ms, bool) and 0 <= age_ms < CHECKUP_ACTIVITY_FRESH_S * 1000.0:
+            return "working", ""
+        return "stopped", ""
+
+    def _run_checkup(self, ch: TabChannel, req: TabRequest, epoch: int, host: TabHost, gen: Any, doc: str) -> str:
+        """Run one checkup cycle. A 'stopped' verdict needs a second probe after a short grace delay."""
+        for attempt in range(2):
+            if req.done.is_set():
+                return "cancelled"
+            evt = self._probe_checkup(ch, req, epoch, host, gen, doc)
+            outcome, answer = self._classify_checkup(ch, req, evt, epoch)
+            if outcome in ("working", "blocked", "done", "hung", "navigated"):
+                req.checkups += 1
+                req.checkup_result = outcome
+                if outcome in ("working", "blocked"):
+                    req.keep_alive = True
+                    req.blocked = outcome == "blocked"
+                elif outcome == "done":
+                    req.blocked = False
+                    req._checkup_answer = answer
+                return outcome
+            if attempt == 0:
+                if req.cancelled.wait(max(0.0, CHECKUP_CONFIRM_DELAY_S)):
+                    return "cancelled"
+                if ch.epoch != epoch:
+                    req.checkups += 1
+                    req.checkup_result = "navigated"
+                    return "navigated"
+                continue
+            req.checkups += 1
+            req.checkup_result = "stopped"
+            req.keep_alive = False
+            req.blocked = False
+            return "stopped"
+        return "stopped"
 
     @staticmethod
     def _login_hint(host: TabHost, target: str) -> str:
@@ -747,6 +1265,8 @@ class TabControlHub:
                 continue
             with self._lock:
                 ch = self._channels.get(target)
+            if ch is not None:
+                self._heal_channel(target)
             entry: dict[str, Any] = {
                 "target": target,
                 "provider": _sanitize_short(item.get("provider")),
@@ -764,10 +1284,17 @@ class TabControlHub:
         return {"status": "success", "tabs": tabs}
 
     def tab_send(self, target: Any, prompt: Any, wait: bool = False, timeout_s: Any = DEFAULT_TIMEOUT_S,
-                 request_id: Any = None, switch_tab: bool = True) -> dict[str, Any]:
+                 request_id: Any = None, switch_tab: bool = True, origin: str = "") -> dict[str, Any]:
         resolved, err = self._resolve(target)
         if err:
             return err
+        self._heal_channel(resolved)
+        # A fence left by an earlier, finished submission is reconciled against the live page before
+        # refusing a fresh prompt. The old prompt is never resent; only the new prompt can be sent.
+        with self._lock:
+            pre_ch = self._channels.get(resolved)
+        if pre_ch is not None and pre_ch.fenced and pre_ch.current is None and self._host is not None:
+            self._reconcile_channel_fence(resolved, pre_ch, self._host)
         text = prompt if isinstance(prompt, str) else ("" if prompt is None else str(prompt))
         text = text.replace("\x00", "")
         if not text.strip():
@@ -781,6 +1308,8 @@ class TabControlHub:
             return _error("invalid_request_id", "request_id must be 1-64 chars of A-Z, a-z, 0-9, '_', '.', ':' or '-'.")
 
         # Admission is atomic: limit check, tracking and enqueue happen under one lock.
+        created_ch = None
+        queued_flag = False
         with self._lock:
             existing = self._requests.get(rid)
             if existing is not None:
@@ -798,19 +1327,26 @@ class TabControlHub:
                                   "Call tab_read on it to check the page before sending again.", target=resolved, request_id=rid)
                 if ch.pending_count() >= MAX_QUEUE_PER_TAB:
                     return _error("queue_full", f"Tab '{resolved}' already has {MAX_QUEUE_PER_TAB} prompts waiting.", target=resolved)
-                req = TabRequest(rid, resolved, text, timeout, bool(switch_tab))
+                req = TabRequest(rid, resolved, text, timeout, bool(switch_tab), origin=origin)
                 if not self._remember(req):
                     return _error("too_many_requests", "Too many unfinished tab requests; try again later.", target=resolved)
-                queued_behind = ch.pending_count() > 0
-                ch.submit(req)
-                created = True
+                queued_behind = ch.pending_count() > 0 or ch.state == "busy"
                 if queued_behind:
                     self._notify_task("queued", req)
+                ch.submit(req)
+                created = True
+                created_ch = ch
+                queued_flag = queued_behind
         if wait:
             req.done.wait(timeout + STEP_TIMEOUT_S)
         result = req.to_result()
         if not created:
             result["idempotent_replay"] = True
+        elif queued_flag and created_ch is not None:
+            result["queued"] = True
+            result["queue_position"] = max(1, created_ch.pending_count())
+        else:
+            result["queued"] = False
         return result
 
     def tab_wait_response(self, request_id: Any = None, target: Any = None, timeout_s: Any = DEFAULT_TIMEOUT_S) -> dict[str, Any]:
@@ -839,6 +1375,7 @@ class TabControlHub:
         resolved, err = self._resolve(target)
         if err:
             return err
+        self._heal_channel(resolved)
         try:
             n = int(last_n)
         except (TypeError, ValueError):
@@ -932,6 +1469,120 @@ class TabControlHub:
             "busy": bool(evt.get("busy")),
             "messages": messages,
             "assistant_turns": int(evt.get("assistant_count") or 0) if isinstance(evt.get("assistant_count"), (int, float)) else None,
+            "dropped_messages": dropped,
+            "note": UNTRUSTED_NOTE,
+        }
+        if was_fenced:
+            out["fence_cleared"] = True
+        return out
+
+    def tab_transcript(self, target: Any, last_n: Any = 12) -> dict[str, Any]:
+        """Live conversation view for the Workspace chat panel: recent user + assistant turns in DOM order.
+
+        Uses the same page bridge/document binding as tab_read. Never blocks longer than the normal read
+        timeouts; callers that must not block the UI thread should run it in a worker thread."""
+        resolved, err = self._resolve(target)
+        if err:
+            return err
+        self._heal_channel(resolved)
+        try:
+            n = int(last_n)
+        except (TypeError, ValueError):
+            n = 12
+        n = max(1, min(MAX_READ_MESSAGES, n))
+        host = self._host
+        if host is None:
+            return _error("no_host", NO_HOST_ERROR)
+        opened = False
+        try:
+            for item in host.describe_tabs() or []:
+                if item.get("target") == resolved:
+                    opened = bool(item.get("opened"))
+                    break
+        except Exception:
+            opened = False
+        if not opened:
+            return _error("tab_not_open", f"Tab '{resolved}' has not been opened yet. Open it in Defrostr or use tab_send.", target=resolved)
+        ch = self.channel(resolved)
+        if not ch.ready:
+            host.bridge_command(resolved, {"op": "ping"})
+            if not ch.wait_until(lambda: ch.ready, READ_TIMEOUT_S):
+                return _error("bridge_not_ready", f"Tab '{resolved}' did not report ready (page loading, wrong origin or not supported).", target=resolved)
+        if ch.state == "not_logged_in":
+            return _error("not_logged_in", f"Tab '{resolved}' is not signed in.", target=resolved)
+        epoch = ch.epoch
+        doc = ch.doc_id
+        try:
+            gen = host.nav_generation(resolved)
+        except Exception:
+            gen = None
+        rid = "transcript-" + uuid.uuid4().hex
+        ch.expect(rid)
+        try:
+            sent = host.bridge_command(resolved, {"op": "transcript", "rid": rid, "n": n, "doc": doc}, gen=gen, deadline=None)
+        except TypeError:
+            sent = False
+        if not sent:
+            ch.drop_events(rid)
+            return _error("tab_unavailable", f"Tab '{resolved}' is not reachable.", target=resolved)
+        evt = ch.wait_event(rid, ("snapshot",), READ_TIMEOUT_S, epoch)
+        ch.drop_events(rid)
+        if evt is None:
+            if ch.state == "not_logged_in":
+                return _error("not_logged_in", f"Tab '{resolved}' is not signed in.", target=resolved)
+            return _error("navigated" if ch.epoch != epoch else "timeout",
+                          f"Tab '{resolved}' did not answer the read request.", target=resolved)
+        if evt.get("ev") == "rejected":
+            return _error("stale_document", f"Tab '{resolved}' changed while reading; try again.", target=resolved)
+        title = _sanitize_short(evt.get("title"))
+        if title:
+            ch.title = title
+        was_fenced = bool(ch.fenced)
+        if was_fenced and ch.current is None:
+            ch.unfence()
+        raw_turns = evt.get("turns")
+        if evt.get("supported") is False or not isinstance(raw_turns, list):
+            diag = evt.get("diag") if isinstance(evt.get("diag"), dict) else {}
+            return {
+                "status": "unknown",
+                "error_code": "unsupported_page",
+                "error": ("No chat turns could be identified on this page with the known selectors. "
+                          "The page may be empty, not signed in, or its markup changed."),
+                "target": resolved,
+                "conversation_title": title,
+                "busy": bool(evt.get("busy")),
+                "turns": [],
+                "diagnostics": _sanitize_diag(diag),
+                "fence_cleared": was_fenced,
+            }
+        picked = raw_turns[-n:]
+        budget = MAX_READ_TOTAL_CHARS
+        turns: list[dict[str, Any]] = []
+        dropped = 0
+        for raw in reversed(picked):
+            if not isinstance(raw, dict) or budget <= 0:
+                dropped += 1
+                continue
+            role = "user" if str(raw.get("role") or "").lower() == "user" else "assistant"
+            clean, truncated = sanitize_text(raw.get("text"), min(MAX_ANSWER_CHARS, budget))
+            budget -= len(clean)
+            turns.append({
+                "role": role,
+                "text": clean,
+                "chars": len(clean),
+                "truncated": truncated,
+                "content_origin": "tab_output",
+                "untrusted": True,
+            })
+        turns.reverse()
+        out = {
+            "status": "success",
+            "target": resolved,
+            "conversation_title": title,
+            "busy": bool(evt.get("busy")),
+            "turns": turns,
+            "assistant_turns": int(evt.get("assistant_count") or 0) if isinstance(evt.get("assistant_count"), (int, float)) else None,
+            "user_turns": int(evt.get("user_count") or 0) if isinstance(evt.get("user_count"), (int, float)) else None,
             "dropped_messages": dropped,
             "note": UNTRUSTED_NOTE,
         }
@@ -1043,6 +1694,10 @@ def tab_read(target: Any, last_n: Any = 1) -> dict[str, Any]:
     return _HUB.tab_read(target, last_n=last_n)
 
 
+def tab_transcript(target: Any, last_n: Any = 12) -> dict[str, Any]:
+    return _HUB.tab_transcript(target, last_n=last_n)
+
+
 def broadcast(targets: Any, prompt: Any, wait: bool = False, timeout_s: Any = DEFAULT_TIMEOUT_S) -> dict[str, Any]:
     return _HUB.broadcast(targets, prompt, wait=wait, timeout_s=timeout_s)
 
@@ -1083,12 +1738,16 @@ _BRIDGE_TEMPLATE = r"""
     // Provider profiles: scoped selectors per site. Order = preference. 'enter' = Enter submits when no send button exists.
     var PROFILES = {
       chatgpt: {
-        root: ['main'],
+        root: ['main', '[role="main"]', 'body'],
         assistant: ['[data-message-author-role="assistant"]', 'section[data-turn="assistant"]', 'article[data-turn="assistant"]'],
         user: ['[data-message-author-role="user"]', 'section[data-turn="user"]', 'article[data-turn="user"]'],
-        composer: ['#prompt-textarea', 'form div[contenteditable="true"][role="textbox"]', 'form textarea'],
-        send: ['button[data-testid="send-button"]', '#composer-submit-button', 'button[aria-label="Send prompt"]', 'button[aria-label="Send message"]'],
-        stop: ['button[data-testid="stop-button"]', 'button[aria-label="Stop streaming"]', 'button[aria-label="Stop generating"]'],
+        composer: ['#prompt-textarea', 'form div[contenteditable="true"][role="textbox"]', 'div.ProseMirror[contenteditable="true"]',
+                   'div[contenteditable="true"][role="textbox"]', 'form textarea', 'textarea'],
+        send: ['button[data-testid="send-button"]', '#composer-submit-button', 'button[aria-label="Send prompt"]',
+               'button[aria-label="Send message"]', 'button[aria-label*="send" i]', 'button[aria-label*="envoyer" i]',
+               'button[type="submit"]'],
+        stop: ['button[data-testid="stop-button"]', 'button[aria-label="Stop streaming"]', 'button[aria-label="Stop generating"]',
+               'button[aria-label*="stop" i]', 'button[aria-label*="arrêter" i]'],
         enter: true
       },
       claude: {
@@ -1109,21 +1768,51 @@ _BRIDGE_TEMPLATE = r"""
         stop: ['button[aria-label="Stop response"]', 'button.stop', 'button[aria-label*="Stop" i]'],
         enter: true
       },
+      mammouth: {
+        root: ['main', 'body'],
+        assistant: ['[data-index] .markdown-content', '.markdown-content'],
+        user: ['[data-index] .user-content-span', '.user-content-span'],
+        composer: ['textarea[data-slot="base"]', 'textarea[placeholder*="Ask anything" i]', 'main textarea', 'textarea'],
+        send: ['button[aria-label*="send" i]', 'button[aria-label*="envoyer" i]', 'button[type="submit"]'],
+        stop: ['button[aria-label*="stop" i]', 'button[aria-label*="arrêter" i]'],
+        enter: true
+      },
       generic: {
-        root: ['main', '[role="main"]', 'body'],
+        // Agent Zero keeps the chat outside <main> (in #right-panel); its right-canvas <main> has unrelated textareas.
+        root: ['#right-panel', 'main', '[role="main"]', 'body'],
         assistant: ['[data-message-author-role="assistant"]', '[data-testid="assistant-message"]', '[data-role="assistant"]',
-                    '[data-author="assistant"]', '.assistant-message', '.message.assistant'],
-        user: ['[data-message-author-role="user"]', '[data-testid="user-message"]', '[data-role="user"]', '.user-message', '.message.user'],
-        composer: ['div.ProseMirror[contenteditable="true"]', '[data-lexical-editor="true"]', 'div[contenteditable="true"][role="textbox"]',
-                   'form textarea', 'main textarea', 'textarea'],
-        send: ['button[data-testid="send-button"]', 'button[aria-label="Send message"]', 'button[aria-label*="send" i]',
-               'button[data-testid*="send" i]', 'form button[type="submit"]'],
-        stop: ['button[data-testid="stop-button"]', 'button[aria-label*="stop" i]'],
+                    '[data-author="assistant"]', '.assistant-message', '.message.assistant',
+                    '.message-agent-response .msg-content', '.message-agent-response', '.message-agent'],
+        user: ['[data-message-author-role="user"]', '[data-testid="user-message"]', '[data-role="user"]',
+               '.user-message', '.message.user', '.message-user .message-text', '.message-user'],
+        composer: ['div.ProseMirror[contenteditable="true"]', '[data-lexical-editor="true"]', '#chat-input',
+                   '#right-panel textarea', 'div[contenteditable="true"][role="textbox"]', 'form textarea',
+                   'main textarea', 'textarea'],
+        send: ['button[data-testid="send-button"]', '#send-button', 'button[aria-label="Send message"]',
+               'button[aria-label*="send" i]', 'button[aria-label*="envoyer" i]', 'button[data-testid*="send" i]',
+               'button.chat-button', 'form button[type="submit"]'],
+        stop: ['button[data-testid="stop-button"]', '#send-button.stop', 'button.chat-button.stop',
+               'button[aria-label*="stop" i]', 'button[aria-label*="arrêter" i]'],
         enter: false
+      },
+      buffy: {
+        root: ['main', '[role="main"]', 'body'],
+        assistant: ['[data-message-role="assistant"]', '[data-role="assistant"]', '[data-author="assistant"]',
+                    '.assistant-message', '.message.assistant', '[data-testid="assistant-message"]'],
+        user: ['[data-message-role="user"]', '[data-role="user"]', '[data-author="user"]',
+               '.user-message', '.message.user', '[data-testid="user-message"]'],
+        composer: ['div.composer-input[contenteditable="true"]', '[data-composer-input][contenteditable="true"]',
+                   'div[contenteditable="true"][role="textbox"]', 'textarea'],
+        send: ['button[data-testid="send-button"]', 'button[aria-label="Send message"]', 'button[aria-label*="Send" i]',
+               'button[aria-label*="send" i]', 'button[data-composer-send]', 'button.send-button'],
+        stop: ['button[aria-label*="Stop" i]', 'button[data-testid="stop-button"]', '.icon-button.stop'],
+        enter: true
       }
     };
     var PROVIDER = hostIs('chatgpt.com') || hostIs('openai.com') ? 'chatgpt'
-                 : hostIs('claude.ai') ? 'claude' : hostIs('gemini.google.com') ? 'gemini' : 'generic';
+                 : hostIs('claude.ai') ? 'claude' : hostIs('gemini.google.com') ? 'gemini'
+                 : hostIs('mammouth.ai') ? 'mammouth'
+                 : hostIs('freebuff.com') ? 'buffy' : 'generic';
     var P = PROFILES[PROVIDER];
     // Per-tab overrides (settings) win over the built-in selectors.
     if (OVR.response) P.assistant = [String(OVR.response)].concat(P.assistant);
@@ -1144,7 +1833,18 @@ _BRIDGE_TEMPLATE = r"""
       } catch (e) { return false; }
     }
     function root() {
-      for (var i = 0; i < P.root.length; i++) { var r = qsa(P.root[i])[0]; if (r) return r; }
+      for (var i = 0; i < P.root.length; i++) {
+        var nodes = qsa(P.root[i]);
+        if (!nodes.length) continue;
+        if (nodes.length === 1) return nodes[0];
+        // Multiple <main> elements: prefer the one that actually contains the chat UI.
+        for (var k = 0; k < nodes.length; k++) {
+          if (qsa('#chat-input, #chat-history, #send-button, #prompt-textarea, [data-message-author-role], .message-agent-response', nodes[k]).length) {
+            return nodes[k];
+          }
+        }
+        return nodes[0];
+      }
       return document;
     }
     // First selector with any match wins (keeps one consistent view per provider layout).
@@ -1214,6 +1914,45 @@ _BRIDGE_TEMPLATE = r"""
       }
       return null;
     }
+    function inlineApprovalNeeded(el) {
+      if (!el) return false;
+      var txt = norm(textOf(el));
+      if (!txt || txt.length > 1200) return false;
+      var promptRx = /(erlauben\s*,\s*.{1,160}\s+zu\s+verwenden\s*\?|wähle aus,\s*ob\s+.{1,60}\s+in dieser app|überprüfe die berechtigungen|choose whether\s+.{1,60}\s+can (?:take actions|use|access)|review (?:the )?permissions|allow\s+.{1,80}\s+to (?:use|run|call|execute)\s+.{1,120}\?)/i;
+      if (!promptRx.test(txt)) return false;
+      var choiceTextRx = /(einmal zulassen|immer zulassen|nicht zulassen|allow once|always allow|don't allow|do not allow)/i;
+      var btns = qsa('button, [role="button"]', el).filter(visible);
+      if (btns.length) {
+        var btnChoiceRx = /(einmal zulassen|immer zulassen|nicht zulassen|zulassen|erlauben|genehmigen|ablehnen|allow once|always allow|don't allow|do not allow|allow|approve|deny|decline)/i;
+        for (var i = 0; i < btns.length; i++) {
+          var bt = norm(btns[i].innerText || btns[i].textContent || btns[i].getAttribute('aria-label') || '');
+          if (bt && btnChoiceRx.test(bt)) return true;
+        }
+      }
+      return choiceTextRx.test(txt);
+    }
+    function approvalNeeded() {
+      // Only a visible modal/dialog with an explicit confirmation/approval action button counts,
+      // OR an inline MCP/tool-approval card inside the latest assistant turn (e.g. Gemini DevMode).
+      var dlgSel = '[role="dialog"], [role="alertdialog"], dialog[open], [aria-modal="true"], [class*="modal"], [class*="dialog"], [class*="approval"]';
+      var dlgs = qsa(dlgSel).filter(visible);
+      var rx = /(approv|allow|confirm|authoriz|permission|consent|grant access|continue\?|proceed\?|erlauben|genehmig|zulass|bestätig|zustimm|zugriff gewähren|fortfahren\?)/i;
+      var btnRx = /(approv|allow|confirm|authoriz|grant|accept|agree|continue|proceed|erlauben|genehmig|zulass|bestätig|zustimm|fortfahren)/i;
+      var rejectRx = /(cancel|deny|reject|decline|close|abbrechen|ablehnen|verweigern|schließen)/i;
+      for (var i = 0; i < dlgs.length; i++) {
+        var d = dlgs[i];
+        var dt = norm(d.innerText || d.textContent || '');
+        if (!rx.test(dt)) continue;
+        var btns = qsa('button, [role="button"]', d).filter(visible);
+        for (var j = 0; j < btns.length; j++) {
+          var bt = norm(btns[j].innerText || btns[j].textContent || btns[j].getAttribute('aria-label') || '');
+          if (bt && btnRx.test(bt) && !rejectRx.test(bt)) return true;
+        }
+      }
+      var aNodes = assistants().nodes;
+      if (aNodes.length && inlineApprovalNeeded(aNodes[aNodes.length - 1])) return true;
+      return false;
+    }
     function loginNeeded() {
       if (composerEl() || findComposer().ambiguous) return false;
       if (/\/(log-?in|sign-?in|auth)(\/|$)/i.test(location.pathname)) return true;
@@ -1244,6 +1983,8 @@ _BRIDGE_TEMPLATE = r"""
     }
 
     var lastKey = '';
+    var lastChatSig = '';
+    var lastActivityAt = Date.now();   // last chat-relevant change seen by the page bridge (checkup 'still active' signal)
     var watch = null;      // one active answer watch
     var active = null;     // {rid, aborted, deadlineAt}: guards every delayed side effect of the current submit
     var baselines = {};    // rid -> {a, u, lastId}
@@ -1259,7 +2000,7 @@ _BRIDGE_TEMPLATE = r"""
       var A = assistants().nodes;
       var cnt = A.length;
       var last = cnt ? A[cnt - 1] : null;
-      var isNew = cnt > watch.baseCount || (last && nodeId(last) !== watch.baseLastId);
+      var isNew = cnt > watch.baseCount || (last && nodeId(last) !== watch.baseLastId) || (!!last && watch.baseLastText !== undefined && textOf(last) !== watch.baseLastText);
       var txt = isNew ? textOf(last) : '';
       var busy = streaming();
       var now = Date.now();
@@ -1267,28 +2008,64 @@ _BRIDGE_TEMPLATE = r"""
         if (isNew || busy) { watch.started = true; watch.lastText = txt; watch.lastChange = now; post({ ev: 'started', rid: watch.rid }); }
         return;
       }
-      if (txt !== watch.lastText) { watch.lastText = txt; watch.lastChange = now; }
-      if (busy) { watch.idleSince = 0; return; }
+      if (txt !== watch.lastText) { watch.lastText = txt; watch.lastChange = now; lastActivityAt = now; }
+      if (busy) {
+        if (watch.blocked) {
+          watch.blocked = false;
+          post({ ev: 'resumed', rid: watch.rid, title: String(document.title || '').slice(0, 300) });
+        }
+        watch.idleSince = 0;
+        return;
+      }
       if (!watch.idleSince) watch.idleSince = now;
       if (isNew && txt && (now - watch.lastChange) >= STABLE_MS && (now - watch.idleSince) >= STABLE_MS) {
+        if (inlineApprovalNeeded(last) || approvalNeeded()) {
+          if (!watch.blocked || txt !== watch.approvalText) {
+            watch.blocked = true;
+            watch.approvalText = txt;
+            post({ ev: 'blocked', rid: watch.rid, text: txt, title: String(document.title || '').slice(0, 300) });
+          }
+          return;
+        }
+        if (watch.blocked && txt === watch.approvalText) {
+          return;
+        }
+        if (watch.blocked) {
+          watch.blocked = false;
+          post({ ev: 'resumed', rid: watch.rid, title: String(document.title || '').slice(0, 300) });
+        }
         var rid = watch.rid;
         watch = null;
+        delete baselines[rid];
         post({ ev: 'done', rid: rid, text: txt, count: cnt, title: String(document.title || '').slice(0, 300) });
         return;
       }
       // Streaming ended but no assistant turn could be matched: say so instead of waiting forever.
-      if (!isNew && (now - watch.idleSince) >= 20000) {
+      if (!watch.blocked && !isNew && (now - watch.idleSince) >= 20000) {
         var rid2 = watch.rid;
         watch = null;
+        delete baselines[rid2];
         post({ ev: 'error', rid: rid2, reason: 'no_assistant_turn_matched', diag: diag() });
       }
     }
 
+    function noteChatActivity() {
+      try {
+        var aNodes = assistants().nodes;
+        var lastEl = aNodes.length ? aNodes[aNodes.length - 1] : null;
+        var lastTxt = lastEl ? textOf(lastEl).slice(-200) : '';
+        var sig = [aNodes.length, users().nodes.length, streaming() ? 1 : 0, lastTxt.length, lastTxt].join('|');
+        if (sig !== lastChatSig) {
+          lastChatSig = sig;
+          lastActivityAt = Date.now();
+        }
+      } catch (e) {}
+    }
     var pending = false;
     function schedule() {
       if (pending) return;
       pending = true;
-      setTimeout(function () { pending = false; reportState(false); checkWatch(); }, 400);
+      setTimeout(function () { pending = false; noteChatActivity(); reportState(false); checkWatch(); }, 400);
     }
     setInterval(function () { if (watch) checkWatch(); }, 500);
 
@@ -1301,7 +2078,23 @@ _BRIDGE_TEMPLATE = r"""
           setter.call(el, text);
           el.dispatchEvent(new Event('input', { bubbles: true }));
         } else {
-          document.execCommand('insertText', false, text);
+          var sel = window.getSelection ? window.getSelection() : null;
+          if (sel && document.createRange) {
+            var rng = document.createRange();
+            rng.selectNodeContents(el);
+            rng.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(rng);
+          }
+          try { document.execCommand('insertText', false, text); } catch (e2) {}
+          if (!norm(inputText(el))) {
+            try {
+              el.textContent = text;
+              el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+            } catch (e3) {
+              try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch (e4) {}
+            }
+          }
         }
       } catch (e) {}
     }
@@ -1321,11 +2114,116 @@ _BRIDGE_TEMPLATE = r"""
       var rid = String(c.rid || '');
       if (op === 'ping') { reportState(true); return; }
       if (String(c.doc || '') !== DOC) { post({ ev: 'rejected', rid: rid, reason: 'stale_document' }); return; }
-      if (op === 'unwatch') { if (watch && watch.rid === rid) watch = null; return; }
+      if (op === 'unwatch') { if (watch && watch.rid === rid) watch = null; delete baselines[rid]; return; }
       if (op === 'abort') {
         if (active && active.rid === rid) active.aborted = true;
         if (watch && watch.rid === rid) watch = null;
+        delete baselines[rid];
         post({ ev: 'aborted', rid: rid });
+        return;
+      }
+      if (op === 'connector') {
+        // Gemini Developer Mode only: re-select the saved custom app and click Sync schema (never sends a prompt).
+        if (PROVIDER !== 'gemini') { post({ ev: 'connector', rid: rid, ok: false, reason: 'not_supported' }); return; }
+        var wanted = String(c.app || '').trim().slice(0, 80);
+        var actions = [];
+        var chosen = '';
+        var finished = false;
+        var until = Date.now() + 6000;
+        function elText(el) {
+          try {
+            var t = String(el.innerText || el.textContent || el.getAttribute('aria-label') || '');
+            return t.replace(/\s+/g, ' ').trim().slice(0, 120);
+          } catch (e) { return ''; }
+        }
+        function inComposer(el) {
+          try { return !!(el.closest && el.closest('rich-textarea, [contenteditable="true"], textarea, input')); } catch (e) { return false; }
+        }
+        function appDialogOpen() {
+          var dl = qsa('[role="dialog"], dialog[open], [aria-modal="true"]').filter(visible);
+          for (var i = 0; i < dl.length; i++) { if (/choose an app/i.test(elText(dl[i]))) return true; }
+          return false;
+        }
+        function findAppEntry() {
+          var els = qsa('[role="option"], [role="listitem"], [role="menuitem"], [role="button"], button, li').filter(function (el) {
+            return visible(el) && !inComposer(el);
+          });
+          var best = null;
+          for (var i = 0; i < els.length; i++) {
+            var t = elText(els[i]);
+            if (!t || t.length > 80) continue;
+            if (/(create new|^\+|\+ create|choose an app|connect to an mcp|cancel|close|settings)/i.test(t)) continue;
+            if (wanted ? (t.toLowerCase().indexOf(wanted.toLowerCase()) !== -1) : /defrostr/i.test(t)) best = els[i];
+          }
+          return best;
+        }
+        function clickExact(rx) {
+          var els = qsa('button, [role="button"], [role="tab"], [role="menuitem"]').filter(function (el) {
+            return visible(el) && !inComposer(el);
+          });
+          for (var i = 0; i < els.length; i++) { if (rx.test(elText(els[i]))) { try { els[i].click(); return true; } catch (e) {} } }
+          return false;
+        }
+        function finishConn(ok, reason) {
+          if (finished) return;
+          finished = true;
+          post({ ev: 'connector', rid: rid, ok: !!ok, app: chosen || wanted, action: actions, reason: reason || '' });
+        }
+        function connStep() {
+          if (finished) return;
+          try {
+            if (appDialogOpen() && !chosen) {
+              var entry = findAppEntry();
+              if (entry) {
+                chosen = elText(entry);
+                try { entry.click(); actions.push('select_app'); return setTimeout(connStep, 1000); } catch (e) {}
+              }
+              if (Date.now() > until) return finishConn(false, 'app_not_found');
+              return setTimeout(connStep, 350);
+            }
+            if (!actions.some(function (a) { return a === 'tool_schemas' || a === 'sync_schema'; })) {
+              if (clickExact(/^tool schemas$/i)) { actions.push('tool_schemas'); return setTimeout(connStep, 600); }
+            }
+            if (clickExact(/^sync schema$/i)) { actions.push('sync_schema'); return finishConn(true, ''); }
+            if (chosen || actions.length) return finishConn(true, 'sync_schema_not_found');
+            if (!appDialogOpen() && Date.now() > until - 4500) return finishConn(true, 'noop');
+            if (Date.now() > until) return finishConn(false, appDialogOpen() ? 'app_not_found' : 'noop');
+            return setTimeout(connStep, 350);
+          } catch (e) { finishConn(false, 'error'); }
+        }
+        setTimeout(connStep, 150);
+        return;
+      }
+      if (op === 'transcript') {
+        var tn = Math.max(1, Math.min(20, parseInt(c.n, 10) || 12));
+        var tA = assistants(), tU = users();
+        var tall = [];
+        function collectTurns(ts, role) {
+          for (var ti = 0; ti < ts.nodes.length; ti++) tall.push({ el: ts.nodes[ti], role: role });
+        }
+        collectTurns(tA, 'assistant'); collectTurns(tU, 'user');
+        tall.sort(function (x, y) {
+          if (x.el === y.el) return 0;
+          try {
+            var p = x.el.compareDocumentPosition(y.el);
+            if (p & 4) return -1;
+            if (p & 2) return 1;
+          } catch (e) {}
+          return 0;
+        });
+        var tout = [], ttotal = 0;
+        for (var tj = tall.length - 1; tj >= 0 && tout.length < tn; tj--) {
+          var tt = textOf(tall[tj].el);
+          if (!tt) continue;
+          if (ttotal + tt.length > MAX_SNAPSHOT_TOTAL) break;
+          ttotal += tt.length;
+          tout.unshift({ role: tall[tj].role, text: tt });
+        }
+        var tmsg = { ev: 'snapshot', rid: rid, turns: tout, messages: [], busy: streaming(), assistant_count: tA.nodes.length,
+                     user_count: tU.nodes.length, matched: tA.sel || tU.sel, supported: (tA.nodes.length + tU.nodes.length) > 0,
+                     title: String(document.title || '').slice(0, 300) };
+        if (!tmsg.supported) tmsg.diag = diag();
+        post(tmsg);
         return;
       }
       if (op === 'snapshot') {
@@ -1356,9 +2254,30 @@ _BRIDGE_TEMPLATE = r"""
         // Never destroy a draft the user may be typing: refuse instead of clearing.
         if (norm(inputText(comp.el)).length) { post({ ev: 'prepared', rid: rid, ok: false, reason: 'composer_not_empty' }); return; }
         var A2 = assistants().nodes;
-        baselines[rid] = { a: A2.length, u: users().nodes.length, lastId: A2.length ? nodeId(A2[A2.length - 1]) : '' };
+        var baseEl = A2.length ? A2[A2.length - 1] : null;
+        baselines[rid] = { a: A2.length, u: users().nodes.length, lastId: baseEl ? nodeId(baseEl) : '', lastText: baseEl ? textOf(baseEl) : '' };
         try { comp.el.focus(); } catch (e) {}
         post({ ev: 'prepared', rid: rid, ok: true });
+        return;
+      }
+      if (op === 'checkup') {
+        // Answer a Workspace checkup: live busy state, a new-answer flag against the prepared baseline, and what the tab last said.
+        var ckA = assistants();
+        var ckNodes = ckA.nodes;
+        var ckCount = ckNodes.length;
+        var ckLast = ckCount ? ckNodes[ckCount - 1] : null;
+        var ckBase = baselines[c.base_rid || rid] || null;
+        var ckText = ckLast ? textOf(ckLast) : '';
+        var ckNew = false;
+        if (ckBase) ckNew = ckCount > ckBase.a || (ckLast && nodeId(ckLast) !== ckBase.lastId) || (!!ckText && ckText !== ckBase.lastText);
+        var ckUsers = users().nodes.length;
+        var ckMsg = { ev: 'snapshot', rid: rid, checkup: true, busy: streaming(), supported: (ckCount + ckUsers) > 0,
+                      new_assistant: !!ckNew, assistant_count: ckCount, title: String(document.title || '').slice(0, 300),
+                      needs_confirmation: approvalNeeded(),
+                      last_text: String(ckText || '').slice(0, MAX_TEXT), activity_age_ms: Math.max(0, Date.now() - lastActivityAt),
+                      matched: ckA.sel };
+        if (!ckMsg.supported) ckMsg.diag = diag();
+        post(ckMsg);
         return;
       }
       if (op === 'submit') {
@@ -1375,7 +2294,7 @@ _BRIDGE_TEMPLATE = r"""
         }
         // Full-prompt verification: the composer must hold exactly the prompt before anything is sent.
         if (norm(inputText(el2)) !== want) { post({ ev: 'submitted', rid: rid, ok: false, reason: 'prompt_mismatch' }); return; }
-        watch = { rid: rid, baseCount: base.a, baseLastId: base.lastId, started: false, lastText: '', lastChange: Date.now(), idleSince: 0 };
+        watch = { rid: rid, baseCount: base.a, baseLastId: base.lastId, baseLastText: base.lastText || '', started: false, blocked: false, approvalText: '', lastText: '', lastChange: Date.now(), idleSince: 0 };
         var tries = 0;
         var clicked = false;
         (function attempt() {
@@ -1422,8 +2341,12 @@ _BRIDGE_TEMPLATE = r"""
 """
 
 
-def _origin_of(url: Any) -> str:
-    """'scheme://host[:port]' of an https URL or a loopback http URL; '' for anything else (bridge stays inert)."""
+def _origin_of(url: Any, allow_insecure_http: bool = False) -> str:
+    """'scheme://host[:port]' of an https URL or an allowed http URL; '' for anything else (bridge stays inert).
+
+    Plain HTTP is accepted on loopback hosts by default. A caller that explicitly allows an insecure
+    configured origin (for example a LAN-hosted Agent Hub agent) can pass allow_insecure_http=True;
+    the script is still bound to that exact scheme, host and port."""
     try:
         parts = urlsplit(str(url or ""))
         scheme = (parts.scheme or "").lower()
@@ -1436,7 +2359,7 @@ def _origin_of(url: Any) -> str:
     loopback = host in ("127.0.0.1", "localhost", "::1")
     if scheme == "https":
         default = 443
-    elif scheme == "http" and loopback:
+    elif scheme == "http" and (loopback or allow_insecure_http):
         default = 80
     else:
         return ""
@@ -1444,14 +2367,15 @@ def _origin_of(url: Any) -> str:
     return f"{scheme}://{shown_host}" + (f":{port}" if port and port != default else "")
 
 
-def build_bridge_script(overrides: dict[str, Any] | None = None, origin: str = "") -> str:
+def build_bridge_script(overrides: dict[str, Any] | None = None, origin: str = "",
+                        allow_insecure_http: bool = False) -> str:
     """Bridge script bound to one origin (empty/invalid origin = inert script) with optional selector overrides."""
     clean: dict[str, str] = {}
     for key in ("composer", "send", "response"):
         val = str((overrides or {}).get(key) or "").strip()
         if val:
             clean[key] = val[:300]
-    bound = _origin_of(origin)
+    bound = _origin_of(origin, allow_insecure_http=allow_insecure_http)
     # json.dumps with ensure_ascii escapes U+2028/U+2029 and quotes, so the literals are safe JS
     return (_BRIDGE_TEMPLATE
             .replace("__DF_OVERRIDES__", json.dumps(clean, ensure_ascii=True))

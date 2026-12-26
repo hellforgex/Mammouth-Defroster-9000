@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.9.9-beta] - 2026-12-25
+
+### ✨ Highlight: Hub MCP Mode, Bounded Core Memory & Skills, Workspace Board & Security Hardening
+
+- **Hub MCP Listing Mode (`server.tool_listing: "hub"`):** Exposes a token-lean core toolset (`task_board`, `knowledge_hub`, `defroster_catalog`, `defroster_execute_tool`, plus optional `powershell_exec` via `server.hub_include_shell`) reducing initial MCP tool discovery overhead significantly while keeping all enabled tools callable via `defroster_execute_tool`.
+- **Bounded Core Memory & Shared Skills:** Added `data/memory/USER.md` / `MEMORY.md` with hard non-truncating character caps (`1,375` / `2,200`), progressive-disclosure `data/skills/<slug>/SKILL.md` storage (`modules/skills_store.py`) surfaced through `knowledge_hub`, and atomic `task_claim` / `task_complete` / `task_block` / `task_brief` heartbeat tracking on the Kanban board.
+- **Workspace Status Board, ComfyUI Link & Auto-Reconnect:**
+  - Added Workspace agent chat panel, status classification (`working` / `queued` / `blocked` / `failed` / `done`), pixel status figures, done-card pagination, and configurable retention (`workspace_ui.done_retention_days`, default `30`).
+  - Added inline approval prompt detection (English and German) transitioning active tasks through `blocked` → `in_progress` → `done`, plus a 300 s checkup loop.
+  - Added `modules/comfyui.py` for ComfyUI status probing and local port/host auto-discovery (`comfyui.url`, default `http://127.0.0.1:8188`).
+  - Added automatic tab recovery, stale-fence reconciliation, startup tab restore, and persistence for `server.public_mcp_url` and `gemini_browser.devmode_app_name`.
+- **Build & Packaging:** Embedded Windows PE version metadata in `Defrostr.spec` (read dynamically from `pyproject.toml`), set `upx=False`, added an early boot splash in `gui.py`, and updated `build.bat` packaging targets to `0.9.9-beta`.
+- **Security Hardening (Audit Fixes):**
+  - **M1:** Tunnel forwarding headers (`CF-Connecting-IP`, `X-Forwarded-For`) claiming loopback IPs can no longer inherit the loopback lockout exemption.
+  - **M2:** Unauthenticated RFC 7591 `/oauth/register` now always generates `client_id` server-side so existing clients cannot be overwritten.
+  - **M4:** SSRF shield now rejects non-global IPs (`not ip.is_global`, `is_unspecified`), blocking CGNAT/Tailscale `100.64.0.0/10`.
+  - **L2:** All constant-time token/secret/PKCE comparisons use UTF-8 byte encoding (`_const_time_eq`), preventing HTTP 500 `TypeError` on non-ASCII inputs and preserving lockout accounting.
+  - **L5:** `generate_secure_token()` now produces full 256-bit tokens (`mc_` + 64 hex chars).
+  - **L8:** Fixed PowerShell single-quote escaping in `qwen_integration.launch_qwen_cli`.
+  - **S2:** `desktop_open` normalizes `file://` URIs, NTFS ADS suffixes, and trailing dots/spaces before checking blocked extensions and workspace boundaries in Read-Only mode.
+  - **S3:** `is_secret_file` strips NTFS alternate data streams (`::...`) and Windows trailing dots/spaces before matching secret patterns.
+- **Version Alignment:** Aligned `gui.py`, `server.py`, `pyproject.toml`, `uv.lock`, `Defrostr.spec`, `cockpit_ui/index.html`, `cockpit_ui/app.js`, `cockpit_bridge.py`, `google_drive.py`, and `build.bat` to `0.9.9-beta`.
+- **Tests:** Added `tests/test_v098_comfyui.py`, `tests/test_v098_mcp_auto_reconnect.py`, `tests/test_v098_workspace_checkup.py`, `tests/test_v098_workspace_status_board.py`, `tests/test_v098_workspace_ui.py`, `tests/test_v099_hub_and_hermes_memory.py`, and `tests/test_v099_security_fixes.py`.
+
+## [0.9.8] - 2026-12-17
+
+### ✨ Highlight: Agent Hub LAN Bridge Fix & Buffy Chat App
+
+- **Agent Hub Tab Bridge on LAN HTTP:** Embedded Agent Hub agent tabs that use a plain-HTTP address on a local network now receive the page bridge. The bridge accepts only the exact configured scheme, host and port for those agent tabs, is still bound to the current document and navigation generation, and rejects every other plain-HTTP non-loopback page. The generic page bridge also recognizes common self-hosted chat markup (composer, send button, assistant and user message selectors), so `tab_send` and `tab_read` work with standard agent web UIs.
+- **Buffy Chat App (`buffy_web`):** Added **Buffy** (the Freebuff web assistant, `https://freebuff.com/?mode=buffy`) as a built-in embedded chat app with an isolated WebView2 profile. It appears in the Chat apps menu, sidebar/rail navigation, visibility toggles, the Modern Cockpit shell, Kanban and cockpit dispatch, and the task scheduler as target `buffy_web`. Chat Tab Control accepts `buffy_web` for `tab_send`, `tab_read`, `broadcast` and `relay`. Design note: the repository has no OpenAI-compatible provider layer, and Buffy is a web chat UI, so it follows the existing built-in embedded chat app pattern. Freebuff sign-in happens inside the embedded tab; Defrostr stores no Freebuff credential.
+- **Agent Hub / Generic Chat Bridge:** Scoped the generic bridge to the chat panel instead of the first `<main>` element, so embedded agent UIs whose composer and history sit outside `<main>` work with `tab_send`, `tab_read` and response waiting. Added textarea composer, aria-label send button, stop control and assistant/user message fallbacks.
+- **Mammouth & ChatGPT Web Profiles:** Added a dedicated `mammouth` bridge profile using the current textarea composer and message markup (`[data-index]`, `.markdown-content`, `.user-content-span`), localized send/stop selectors, and expanded the ChatGPT composer/send selectors for the current editor and non-English labels. Contenteditable insertion now places the caret explicitly and falls back to an input event if trusted insertion did not take.
+- **Legacy Scheduler Path:** Added the same selector fallbacks to `send_chat_prompt` for scheduled web-chat tasks.
+- **Tests:** New `tests/test_v098_features.py` covering LAN-HTTP Agent Hub bridge origins, Buffy registration and dispatch mapping, bridge profiles and legacy selector fallbacks; version alignment checks updated to v0.9.8.
+
 ## [0.9.7] - 2026-12-09
 
 ### ✨ Highlight: Modern WebView2 Cockpit, Unreal Viewport & OAuth 2.1 Hardening

@@ -69,20 +69,20 @@ copy "install.ps1" "dist\Defrostr\" /Y
 if exist "cloudflared.exe" copy "cloudflared.exe" "dist\Defrostr\" /Y
 
 echo ===================================================
-echo   Packaging release ZIP: Defrostr-v0.9.7-windows-x64.zip
+echo   Packaging release ZIP: Defrostr-v0.9.9-beta-windows-x64.zip
 echo ===================================================
-powershell -Command "Compress-Archive -Path 'dist\Defrostr\*' -DestinationPath '..\Defrostr-v0.9.7-windows-x64.zip' -Force"
-%PYTHON_EXE% -c "import hashlib; h = hashlib.sha256(open('..\Defrostr-v0.9.7-windows-x64.zip', 'rb').read()).hexdigest().lower(); open('..\Defrostr-v0.9.7-windows-x64.zip.sha256', 'w').write(h + '\n')"
+powershell -Command "Compress-Archive -Path 'dist\Defrostr\*' -DestinationPath '..\Defrostr-v0.9.9-beta-windows-x64.zip' -Force"
+%PYTHON_EXE% -c "import hashlib; h = hashlib.sha256(open('..\Defrostr-v0.9.9-beta-windows-x64.zip', 'rb').read()).hexdigest().lower(); open('..\Defrostr-v0.9.9-beta-windows-x64.zip.sha256', 'w').write(h + '\n')"
 
 echo ===================================================
-echo   Syncing to unpacked test directory: ..\Defrostr-v0.9.7
+echo   Syncing to unpacked test directory: ..\Defrostr-v0.9.9-beta
 echo ===================================================
-if not exist "..\Defrostr-v0.9.7" mkdir "..\Defrostr-v0.9.7"
-robocopy "dist\Defrostr" "..\Defrostr-v0.9.7" /E /NP /NFL /NDL /R:0 /W:0 /XF config.json oauth.db tasks.db memory.db hosts.json credentials.json /XD data workspace
+if not exist "..\Defrostr-v0.9.9-beta" mkdir "..\Defrostr-v0.9.9-beta"
+robocopy "dist\Defrostr" "..\Defrostr-v0.9.9-beta" /E /NP /NFL /NDL /R:0 /W:0 /XF config.json oauth.db tasks.db memory.db hosts.json credentials.json /XD data workspace
 
 if not exist "..\releases" mkdir "..\releases"
-copy "..\Defrostr-v0.9.7-windows-x64.zip" "..\releases\" /Y
-copy "..\Defrostr-v0.9.7-windows-x64.zip.sha256" "..\releases\" /Y
+copy "..\Defrostr-v0.9.9-beta-windows-x64.zip" "..\releases\" /Y
+copy "..\Defrostr-v0.9.9-beta-windows-x64.zip.sha256" "..\releases\" /Y
 
 echo ===================================================
 echo   Build completed successfully! Output: dist\Defrostr

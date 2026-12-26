@@ -9,7 +9,7 @@ import re
 import time
 import hashlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from collections.abc import AsyncGenerator
 
 import asyncio
@@ -146,7 +146,7 @@ from modules.google_drive import (
 # Initialize FastMCP Server with streamlined 42-tool capability surface
 mcp = FastMCP(
     name="Defrostr",
-    instructions="""Defrostr (v0.9.7): Streamlined Windows Cockpit & Tool Hub for ChatGPT, Claude, Gemini, Mammouth.ai, and self-hosted agent web UIs (Agent Hub).
+    instructions="""Defrostr (v0.9.9-beta): Streamlined Windows Cockpit & Tool Hub for ChatGPT, Claude, Gemini, Mammouth.ai, Buffy, and self-hosted agent web UIs (Agent Hub).
 Core capabilities (49 consolidated tools total across all 18 modules):
 - Files & Code Search: 'file_read', 'file_write', 'file_replace_chunk', 'file_search_text', 'directory_list', 'workspace_code_search'
 - Shell & Apps: 'powershell_exec' (PowerShell/CMD), 'desktop_open', 'process_manage'
@@ -164,7 +164,7 @@ Write scripts via 'file_write' and run them locally via 'powershell_exec' ($0 co
 )
 
 
-_ALWAYS_ALLOWED_TOOLS = ("defroster_catalog", "defroster_health_check", "defroster_execute_tool")
+_ALWAYS_ALLOWED_TOOLS = ("defroster_catalog", "defroster_health_check", "defroster_execute_tool", "knowledge_hub")
 
 
 def _selected_tools(cfg):
@@ -194,6 +194,8 @@ def get_tool_picker_items():
 def _profile_allows_tool(tool_name: str, cfg: dict) -> bool:
     """True if the active tool profile permits calling `tool_name` (same rule for advertising and dispatch)."""
     if tool_name in _ALWAYS_ALLOWED_TOOLS:
+        return True
+    if tool_name == "task_board" and str(cfg.get("server", {}).get("tool_listing", "compact")).strip().lower() == "hub":
         return True
     profile_key = str(cfg.get("server", {}).get("tool_profile", "mammouth_safe")).strip().lower()
     if profile_key == "all":
@@ -403,7 +405,7 @@ def task_schedule_create(
         prompt: Prompt or command to run on each trigger.
         interval_minutes: Minutes between runs (default 5.0, min 0.2).
         repeat_count: Max runs (0 = continuous).
-        target: 'auto' (active web tab), 'chatgpt_web', 'claude_web', 'gemini_web', 'mammouth_web', 'agent_web' (Agent Hub active agent), 'agent_web:<id>' (a configured Agent Hub agent), 'mammouth_code', 'powershell', or 'notification'.
+        target: 'auto' (active web tab), 'chatgpt_web', 'claude_web', 'gemini_web', 'mammouth_web', 'buffy_web', 'agent_web' (Agent Hub active agent), 'agent_web:<id>' (a configured Agent Hub agent), 'mammouth_code', 'powershell', or 'notification'.
         start_immediately: Run first execution immediately (in ~1s) instead of waiting one interval.
     """
     resolved_target = str(target or "auto").strip().lower()
@@ -512,7 +514,7 @@ async def tabs_list() -> dict[str, Any]:
 
 
 async def tab_send(target: str, prompt: str, wait: bool = False, timeout_s: int = 300, request_id: str | None = None, max_chars: int | None = None) -> dict[str, Any]:
-    """Send a prompt to a chat tab (chatgpt_web|claude_web|gemini_web|mammouth_web|agent_web[:id]); wait=true returns the answer; same request_id = same request. max_chars limits the returned answer text (reports truncated)."""
+    """Send a prompt to a chat tab (chatgpt_web|claude_web|gemini_web|mammouth_web|buffy_web|agent_web[:id]); wait=true returns the answer; same request_id = same request. max_chars limits the returned answer text (reports truncated)."""
     res = await asyncio.to_thread(_tab_control.tab_send, target, prompt, wait, timeout_s, request_id)
     return _tab_control.limit_answer_chars(res, max_chars)
 
@@ -609,7 +611,7 @@ _DEFROSTER_MODULE_CATALOG: dict[str, dict[str, Any]] = {
         "title": "Task Scheduler & Automation Engine",
         "description": "Schedule recurring prompts (ChatGPT Web / Claude Web / Gemini Web / Mammouth Web) or scripts and manage scheduled jobs.",
         "tools": [
-            {"name": "task_schedule_create", "desc": "Create recurring task (interval_minutes, prompt, target='auto'|'chatgpt_web'|'claude_web'|'gemini_web'|'mammouth_web'|'agent_web'|'agent_web:<id>'|'powershell')."},
+            {"name": "task_schedule_create", "desc": "Create recurring task (interval_minutes, prompt, target='auto'|'chatgpt_web'|'claude_web'|'gemini_web'|'mammouth_web'|'buffy_web'|'agent_web'|'agent_web:<id>'|'powershell')."},
             {"name": "task_schedule_manage", "desc": "List, presets, pause, resume, trigger, stop, test_run, dry_run, history, or delete tasks."}
         ]
     },
@@ -1208,9 +1210,120 @@ def _coerce_tool_arguments(arguments: Any) -> dict[str, Any]:
     raise ValueError("'arguments' must be an object or a JSON object string")
 
 
+def knowledge_hub(
+    action: Literal[
+        "core_read",
+        "core_update",
+        "memory_search",
+        "memory_save",
+        "memory_delete",
+        "skill_list",
+        "skill_get",
+        "skill_save",
+        "skill_delete",
+        "skill_record_outcome",
+    ] = "skill_list",
+    slot: str = "both",
+    mode: str = "append",
+    key: str = "",
+    content: str = "",
+    category: str = "general",
+    query: str = "",
+    slug: str = "",
+    name: str = "",
+    description: str = "",
+    tags: str = "",
+    triggers: str = "",
+    outcome: str = "success",
+    lesson: str = "",
+    agent: str = "",
+    limit: int = 30,
+) -> dict[str, Any] | list[dict[str, Any]] | str:
+    """Shared Hermes-style Core Memory (USER.md/MEMORY.md), archive, and SKILL.md library.
+
+    Args:
+        action: 'core_read', 'core_update', 'memory_search', 'memory_save', 'memory_delete', 'skill_list', 'skill_get', 'skill_save', 'skill_delete', 'skill_record_outcome'.
+        slot: 'user', 'memory', or 'both' (for core_read/core_update).
+        mode: 'append', 'replace', or 'remove_line' (for core_update).
+        key: Memory key (for memory_save/memory_search/memory_delete).
+        content: Text body (for core_update, memory_save, skill_save).
+        category: Memory category (default 'general').
+        query: Search term (for memory_search, skill_list).
+        slug: Skill slug (for skill_get/skill_save/skill_delete/skill_record_outcome).
+        name: Skill display name (for skill_save).
+        description: Short Level-0 description (for skill_save).
+        tags: Optional comma-separated tags (for skill_save).
+        triggers: Optional trigger keywords (for skill_save).
+        outcome: 'success' or 'failure' (for skill_record_outcome).
+        lesson: Compact lesson learned (for skill_record_outcome).
+        agent: Harness/agent id (e.g. 'hermes', 'buffy', 'gemini_web').
+        limit: Max items returned (default 30).
+    """
+    cfg = load_config()
+    mods = cfg.get("modules", {})
+    act = str(action or "skill_list").strip().lower()
+
+    if act in ("core_read", "core_update", "memory_search", "memory_save", "memory_delete"):
+        if not mods.get("memory", {}).get("enabled", True):
+            return {"status": "error", "error": "Module 'memory' is currently disabled in Defrostr settings."}
+        from modules.memory import (
+            core_memory_read,
+            core_memory_update,
+            memory_delete_clean as _mem_del,
+            memory_recall_clean as _mem_recall,
+            memory_save_clean as _mem_save,
+        )
+        if act == "core_read":
+            return core_memory_read(slot=slot or "both")
+        if act == "core_update":
+            return core_memory_update(slot=slot or "memory", content=content, mode=mode or "append")
+        if act == "memory_search":
+            return _mem_recall(query=query, key=key, category=category if category != "general" else "", limit=limit)
+        if act == "memory_save":
+            return _mem_save(key=key or slug or name, content=content, category=category or "general")
+        return _mem_del(key=key or slug or name)
+
+    if act in ("skill_list", "skill_get", "skill_save", "skill_delete", "skill_record_outcome"):
+        if not mods.get("skills", {}).get("enabled", True):
+            return {"status": "error", "error": "Module 'skills' is currently disabled in Defrostr settings."}
+        from modules import skills_store
+        if act == "skill_list":
+            return skills_store.skill_list(query=query, tag=tags, limit=limit)
+        if act == "skill_get":
+            return skills_store.skill_get(slug or key or name)
+        if act == "skill_save":
+            return skills_store.skill_save(
+                name=name or slug or key,
+                description=description,
+                body=content,
+                slug=slug or key,
+                tags=tags,
+                triggers=triggers,
+                source_agent=agent,
+            )
+        if act == "skill_record_outcome":
+            return skills_store.skill_record_outcome(
+                slug=slug or key or name,
+                outcome=outcome or "success",
+                lesson=lesson or content,
+                agent=agent,
+            )
+        return skills_store.skill_delete(slug or key or name)
+
+    return {
+        "status": "error",
+        "error": (
+            f"Unknown knowledge_hub action '{action}'. Valid: "
+            "'core_read', 'core_update', 'memory_search', 'memory_save', 'memory_delete', "
+            "'skill_list', 'skill_get', 'skill_save', 'skill_delete', 'skill_record_outcome'."
+        ),
+    }
+
+
 async def defroster_execute_tool(
     tool_name: str,
     arguments: dict[str, Any] | str | None = None,
+    task_id: int | None = None,
     ctx: Context | None = None
 ) -> dict[str, Any]:
     """Execute a tool from the active Defrostr profile on demand.
@@ -1218,6 +1331,7 @@ async def defroster_execute_tool(
     Args:
         tool_name: Name of the Defroster tool to execute (e.g. 'desktop_get_screen_info', 'system_get_specs').
         arguments: Key-value object of arguments for the tool. A JSON object string is accepted too.
+        task_id: Optional Kanban task ID to increment its live tool-call heartbeat.
     """
     if not tool_name or not isinstance(tool_name, str):
         return {"status": "error", "error": "Invalid or missing 'tool_name' parameter."}
@@ -1266,6 +1380,12 @@ async def defroster_execute_tool(
 
     try:
         call_res = await mcp.call_tool(exec_name, exec_args)
+        if task_id is not None:
+            try:
+                from modules.tasks_kanban import task_record_tool_call
+                task_record_tool_call(task_id, exec_name)
+            except Exception:
+                pass
         if hasattr(call_res, "is_error") and call_res.is_error:
             err_msg = ""
             if hasattr(call_res, "content") and call_res.content:
@@ -1417,6 +1537,7 @@ def register_active_tools():
     register()(defroster_catalog)
     register()(defroster_health_check)
     register()(defroster_execute_tool)
+    register()(knowledge_hub)
     cfg = load_config()
     mods = cfg.get("modules", {})
 
@@ -1515,6 +1636,7 @@ _DEFROSTER_TOOL_TO_MODULE: dict[str, str] = {
     "defroster_catalog": "core",
     "defroster_health_check": "core",
     "defroster_execute_tool": "core",
+    "knowledge_hub": "core",
     # Canonical streamlined tools + legacy alias routing
     "memory_save": "memory", "memory_recall": "memory", "memory_get": "memory", "memory_delete": "memory", "memory_list": "memory",
     "task_board": "tasks_kanban", "task_create": "tasks_kanban", "task_update": "tasks_kanban", "task_list": "tasks_kanban", "task_delete": "tasks_kanban",
@@ -1587,11 +1709,26 @@ _LAZY_LISTED_TOOLS = frozenset({
     "tabs_list", "tab_send", "tab_wait_response", "tab_read", "broadcast", "relay",
 })
 
+_HUB_LISTED_TOOLS = frozenset({
+    "task_board", "knowledge_hub", "defroster_catalog", "defroster_execute_tool",
+})
+
 
 def _lazy_filter(tools: Any) -> Any:
-    if _tool_listing_mode() != "lazy":
-        return tools
-    return [t for t in tools if (t.get("name") if isinstance(t, dict) else getattr(t, "name", "")) in _LAZY_LISTED_TOOLS]
+    mode = _tool_listing_mode()
+    if mode == "lazy":
+        return [t for t in tools if (t.get("name") if isinstance(t, dict) else getattr(t, "name", "")) in _LAZY_LISTED_TOOLS]
+    if mode == "hub":
+        allowed = set(_HUB_LISTED_TOOLS)
+        try:
+            srv_cfg = load_config().get("server", {})
+            if bool(srv_cfg.get("hub_include_shell", True)):
+                allowed.add("powershell_exec")
+        except Exception:
+            allowed.add("powershell_exec")
+        return [t for t in tools if (t.get("name") if isinstance(t, dict) else getattr(t, "name", "")) in allowed]
+    # Keep knowledge_hub hidden outside 'hub' mode so legacy compact/full counts stay at 49 tools.
+    return [t for t in tools if (t.get("name") if isinstance(t, dict) else getattr(t, "name", "")) != "knowledge_hub"]
 
 
 _TOOL_DESC_MAX = 64
@@ -1599,12 +1736,12 @@ _PARAM_DESC_MAX = 34
 
 
 def _tool_listing_mode() -> str:
-    """server.tool_listing: 'full' (legacy schemas) | 'compact' (default) | 'lazy' (compact + reduced list)."""
+    """server.tool_listing: 'full' | 'compact' (default) | 'lazy' | 'hub' (task_board + knowledge_hub + catalog + execute + opt. shell)."""
     try:
         mode = str(load_config().get("server", {}).get("tool_listing", "compact")).strip().lower()
     except Exception:
         mode = "compact"
-    return mode if mode in ("full", "compact", "lazy") else "compact"
+    return mode if mode in ("full", "compact", "lazy", "hub") else "compact"
 
 
 def _short_text(text: str, limit: int) -> str:
@@ -1777,6 +1914,7 @@ _MULTILINGUAL_TOOL_HINTS: dict[str, str] = {
     "clipboard_manage": "Zwischenablage lesen, setzen",
     # Tasks, Scheduler, Workspace, Drive, SSH, Coding & Web
     "task_board": "Kanban Aufgabe verwalten",
+    "knowledge_hub": "Core Memory USER/MEMORY, Archiv, Hermes Skills",
     "task_schedule_create": "Zeitplan, Cron erstellen",
     "task_schedule_manage": "Zeitplan Pause, Resume, Trigger, Verlauf",
     "gdrive_list": "Google Drive suchen, auflisten",
@@ -1832,6 +1970,7 @@ _TOOL_ANNOTATION_HINTS: dict[str, dict] = {
     "browser_inspect": _hint(read_only=True, open_world=True),
     # Writes, but additive / non-destructive
     "memory_save": _hint(),
+    "knowledge_hub": _hint(),
     "task_board": _hint(),
     "task_schedule_create": _hint(),
     "clipboard_manage": _hint(),
@@ -1977,7 +2116,9 @@ async def _profile_filtered_list_tools(*args, **kwargs) -> Any:
         ]
     else:
         profile_info = TOOL_PROFILES.get(profile_key, TOOL_PROFILES["mammouth_safe"])
-        allowed_names = set(profile_info.get("tools", [])) | {"defroster_catalog", "defroster_health_check", "defroster_execute_tool"}
+        allowed_names = set(profile_info.get("tools", [])) | {"defroster_catalog", "defroster_health_check", "defroster_execute_tool", "knowledge_hub"}
+        if _tool_listing_mode() == "hub":
+            allowed_names.add("task_board")
         filtered_tools = [t for t in tools if t.name in allowed_names]
 
     filtered_tools = _lazy_filter([t for t in filtered_tools if _selection_allows_tool(t.name, cfg)])
@@ -2014,7 +2155,9 @@ if hasattr(mcp, "_list_tools_mcp"):
                 ]
             else:
                 profile_info = TOOL_PROFILES.get(profile_key, TOOL_PROFILES["mammouth_safe"])
-                allowed_names = set(profile_info.get("tools", [])) | {"defroster_catalog", "defroster_health_check", "defroster_execute_tool"}
+                allowed_names = set(profile_info.get("tools", [])) | {"defroster_catalog", "defroster_health_check", "defroster_execute_tool", "knowledge_hub"}
+                if _tool_listing_mode() == "hub":
+                    allowed_names.add("task_board")
                 result.tools = [t for t in result.tools if t.name in allowed_names]
         result.tools = _lazy_filter([t for t in result.tools if _selection_allows_tool(t.name, cfg)])
         for tool in result.tools:
@@ -2152,7 +2295,9 @@ if hasattr(mcp, "_mcp_server"):
                         ]
                     else:
                         profile_info = TOOL_PROFILES.get(profile_key, TOOL_PROFILES["mammouth_safe"])
-                        allowed_names = set(profile_info.get("tools", [])) | {"defroster_catalog", "defroster_health_check", "defroster_execute_tool"}
+                        allowed_names = set(profile_info.get("tools", [])) | {"defroster_catalog", "defroster_health_check", "defroster_execute_tool", "knowledge_hub"}
+                        if _tool_listing_mode() == "hub":
+                            allowed_names.add("task_board")
                         filtered = [t for t in tools_list if getattr(t, "name", "") in allowed_names]
 
                     filtered = _lazy_filter([t for t in filtered if _selection_allows_tool(t.name, cfg)])
@@ -2275,6 +2420,11 @@ def _record_successful_auth(client_ip: str) -> None:
     _failed_ip_attempts.pop(client_ip, None)
 
 
+def _const_time_eq(a: str, b: str) -> bool:
+    """Constant-time string comparison safe for non-ASCII inputs (never raises TypeError)."""
+    return secrets.compare_digest(str(a).encode("utf-8"), str(b).encode("utf-8"))
+
+
 _LOOPBACK_PEERS = ("127.0.0.1", "::1", "localhost")
 
 
@@ -2284,17 +2434,20 @@ def _resolve_client_ip(peer_ip: str, header_map: dict[str, str]) -> str:
     Only a loopback peer (the local tunnel process) is trusted to supply forwarding headers.
     CF-Connecting-IP is set by Cloudflare itself; otherwise the LAST X-Forwarded-For entry is used,
     because that is the one appended by the tunnel — earlier entries are client-controlled and spoofable.
-    A tunnelled request without a usable header is tagged so it never inherits the loopback exemption.
+    A tunnelled request claiming a loopback IP or missing a usable header is tagged so it never
+    inherits the loopback lockout exemption.
     """
     if peer_ip not in _LOOPBACK_PEERS:
         return peer_ip
     cf_ip = header_map.get("cf-connecting-ip", "").strip()
     if cf_ip:
-        return cf_ip
+        return "tunnel-unknown" if cf_ip.lower() in _LOOPBACK_PEERS else cf_ip
     forwarded_for = header_map.get("x-forwarded-for", "").strip()
     if forwarded_for:
         last_hop = forwarded_for.split(",")[-1].strip()
-        return last_hop or "tunnel-unknown"
+        if not last_hop or last_hop.lower() in _LOOPBACK_PEERS:
+            return "tunnel-unknown"
+        return last_hop
     if header_map.get("x-forwarded-host") or header_map.get("x-forwarded-proto"):
         return "tunnel-unknown"
     return peer_ip
@@ -2674,9 +2827,12 @@ def _verify_pkce(code_verifier: str, code_challenge: str, method: str = "S256") 
         return False
     # Enforce S256 only per RFC 7636 / OAuth 2.1 best practices (plain is deprecated and insecure)
     if method == "S256":
-        digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+        try:
+            digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+        except UnicodeEncodeError:
+            return False
         computed = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
-        return secrets.compare_digest(computed, code_challenge.rstrip("="))
+        return _const_time_eq(computed, code_challenge.rstrip("="))
     return False
 
 
@@ -2964,7 +3120,7 @@ async def oauth_register(request: Request):
     if reg_token:
         auth_header = request.headers.get("authorization", "")
         provided = auth_header[7:].strip() if auth_header.startswith("Bearer ") else ""
-        if not provided or not secrets.compare_digest(provided, reg_token):
+        if not provided or not _const_time_eq(provided, reg_token):
             logger.warning("OAuth /oauth/register rejected: invalid registration_token (%s)", client_ip)
             return JSONResponse(
                 {"error": "unauthorized", "error_description": "Valid registration_token required for dynamic client registration."},
@@ -3002,7 +3158,8 @@ async def oauth_register(request: Request):
             )
 
     auth_method = body.get("token_endpoint_auth_method") or "client_secret_basic"
-    client_id = body.get("client_id") or f"mcp_{secrets.token_hex(16)}"
+    # Always assign client_id server-side (RFC 7591) so unauthenticated DCR cannot overwrite existing clients.
+    client_id = f"mcp_{secrets.token_hex(16)}"
     client_secret = secrets.token_urlsafe(32) if auth_method != "none" else ""
     _save_oauth_client(client_id, client_secret, client_name, redirect_uris)
 
@@ -3340,7 +3497,7 @@ async def oauth_authorize(request: Request):
             enforce_auth = server_cfg.get("enforce_auth", True)
             expected_token = str(server_cfg.get("api_token", "") or "").strip()
             if enforce_auth:
-                if not owner_token or not expected_token or not secrets.compare_digest(owner_token, expected_token):
+                if not owner_token or not expected_token or not _const_time_eq(owner_token, expected_token):
                     _record_failed_auth(client_ip, now)
                     logger.warning("OAuth consent rejected: invalid owner API token from %s", client_ip)
                     return _render_consent_page(request, client_name, csrf_params,
@@ -3411,7 +3568,7 @@ async def oauth_token(request: Request):
 
         # F-09 Fix: Verify client_id matches the code's bound client_id
         code_client_id = code_data.get("client_id", "")
-        if code_client_id and client_id and not secrets.compare_digest(client_id, code_client_id):
+        if code_client_id and client_id and not _const_time_eq(client_id, code_client_id):
             logger.warning("OAuth /oauth/token rejected: client_id mismatch")
             return JSONResponse({"error": "invalid_grant", "error_description": "client_id does not match the authorization code"}, status_code=400)
         effective_client_id = client_id or code_client_id
@@ -3427,7 +3584,7 @@ async def oauth_token(request: Request):
         if client_secret and effective_client_id:
             client_info = _get_oauth_client(effective_client_id)
             if client_info and client_info.get("client_secret"):
-                if not secrets.compare_digest(client_secret, client_info["client_secret"]):
+                if not _const_time_eq(client_secret, client_info["client_secret"]):
                     logger.warning("OAuth /oauth/token rejected: invalid client_secret (client_id=%s)", effective_client_id)
                     return JSONResponse({"error": "invalid_client", "error_description": "Invalid client_secret"}, status_code=401)
 
@@ -3689,7 +3846,7 @@ class SecurityAndAuthMiddleware:
 
                 is_valid = False
                 if provided_token:
-                    if self.token and secrets.compare_digest(provided_token, self.token) or _is_valid_oauth_token(provided_token):
+                    if self.token and _const_time_eq(provided_token, self.token) or _is_valid_oauth_token(provided_token):
                         is_valid = True
 
                 # Check active authenticated SSE session for POST /messages from verified SSE clients

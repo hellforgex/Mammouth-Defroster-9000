@@ -88,11 +88,13 @@ def _is_trusted_web_origin(source: Any, start_url: Any = None) -> bool:
 MAX_WEB_MESSAGE_CHARS = 700_000  # raw page message cap (answers are capped lower after parsing)
 
 
-def _is_tab_bridge_origin(source: Any, start_url: Any) -> bool:
+def _is_tab_bridge_origin(source: Any, start_url: Any, allow_insecure_http: bool = False) -> bool:
     """True if a tab-control bridge message comes from the tab's own start origin.
 
     Scheme, host and port must all equal the configured start page (so a plain-http agent UI on
-    127.0.0.1:<port> works, but no other site, port or scheme can report answers for the tab)."""
+    127.0.0.1:<port> works, but no other site, port or scheme can report answers for the tab).
+    Plain HTTP on a non-loopback host is refused unless the caller explicitly allows the
+    configured origin (allow_insecure_http=True, used for LAN-hosted Agent Hub agents)."""
     if not isinstance(source, str) or not source or not isinstance(start_url, str) or not start_url:
         return False
     try:
@@ -104,8 +106,9 @@ def _is_tab_bridge_origin(source: Any, start_url: Any) -> bool:
         return False
     if src.scheme.lower() not in ("https", "http") or not src.hostname:
         return False
-    # Outbound/inbound tab control needs a secure origin: HTTPS, or plain HTTP on a loopback host only.
-    if src.scheme.lower() == "http" and (src.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+    # Outbound/inbound tab control needs a secure origin: HTTPS, plain HTTP on loopback, or an
+    # explicitly allowed configured origin.
+    if src.scheme.lower() == "http" and not allow_insecure_http and (src.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
         return False
     return (
         src.scheme.lower() == start.scheme.lower()
@@ -415,6 +418,7 @@ class DefrostrBrowserFrame(ctk.CTkFrame):
         send_selector: str | None = None,
         response_selector: str | None = None,
         embedded_only: bool = False,
+        allow_insecure_bridge_origin: bool = False,
         **kwargs
     ):
         super().__init__(master, fg_color=BROWSER_VIEWPORT_BG, corner_radius=0, **kwargs)
@@ -425,6 +429,8 @@ class DefrostrBrowserFrame(ctk.CTkFrame):
         self.response_selector = str(response_selector or "").strip()
         # Chat tab control: page bridge (opt-in) and the callback that receives its events
         self.tab_bridge_enabled = False
+        # Explicit opt-in for a configured plain-HTTP non-loopback chat origin (e.g. a LAN agent).
+        self.allow_insecure_bridge_origin = bool(allow_insecure_bridge_origin)
         self._doc_generation = 0          # bumped on every top-level navigation start (tab control binds ops to it)
         self.tab_nav_cb = None
         self.tab_event_cb: Callable[[dict[str, Any]], None] | None = None
@@ -973,7 +979,10 @@ class DefrostrBrowserFrame(ctk.CTkFrame):
                     if current_uri and not current_uri.lower().startswith("about:blank"):
                         self._nav_completed = True
                     # Pages loaded before the bridge was registered get it injected once (the bridge is idempotent)
-                    if getattr(self, "tab_bridge_enabled", False) and _is_tab_bridge_origin(current_uri, getattr(self, "start_url", None)):
+                    if getattr(self, "tab_bridge_enabled", False) and _is_tab_bridge_origin(
+                        current_uri, getattr(self, "start_url", None),
+                        allow_insecure_http=bool(getattr(self, "allow_insecure_bridge_origin", False)),
+                    ):
                         self._safe_ui_call(self._inject_tab_bridge_now, force_async=True)
                     if current_uri and hasattr(self, "lbl_url"):
                         self._safe_ui_call(lambda u=current_uri: self.lbl_url.configure(text=f"🔒 {u}") if hasattr(self, "lbl_url") else None, force_async=True)
@@ -1355,7 +1364,10 @@ class DefrostrBrowserFrame(ctk.CTkFrame):
                 if (
                     callable(cb)
                     and getattr(self, "tab_bridge_enabled", False)
-                    and _is_tab_bridge_origin(source, getattr(self, "start_url", None))
+                    and _is_tab_bridge_origin(
+                        source, getattr(self, "start_url", None),
+                        allow_insecure_http=bool(getattr(self, "allow_insecure_bridge_origin", False)),
+                    )
                 ):
                     try:
                         cb(parsed_data)
@@ -1409,7 +1421,8 @@ class DefrostrBrowserFrame(ctk.CTkFrame):
             "composer": getattr(self, "composer_selector", ""),
             "send": getattr(self, "send_selector", ""),
             "response": getattr(self, "response_selector", ""),
-        }, origin=getattr(self, "start_url", "") or "")
+        }, origin=getattr(self, "start_url", "") or "",
+            allow_insecure_http=bool(getattr(self, "allow_insecure_bridge_origin", False)))
 
     def set_tab_bridge(self, enabled: bool, event_cb: Callable[[dict[str, Any]], None] | None = None,
                        nav_cb: Callable[[], None] | None = None):
@@ -1448,7 +1461,10 @@ class DefrostrBrowserFrame(ctk.CTkFrame):
             return False
         if gen is not None and int(gen) != int(getattr(self, "_doc_generation", 0)):
             return False
-        return _is_tab_bridge_origin(self.current_source(), getattr(self, "start_url", None))
+        return _is_tab_bridge_origin(
+            self.current_source(), getattr(self, "start_url", None),
+            allow_insecure_http=bool(getattr(self, "allow_insecure_bridge_origin", False)),
+        )
 
     def nav_generation(self) -> int:
         return int(getattr(self, "_doc_generation", 0))
@@ -1461,7 +1477,10 @@ class DefrostrBrowserFrame(ctk.CTkFrame):
                 return False
         elif not HAS_WEBVIEW2 or not self.is_embedded or not self.edge or not getattr(self, "tab_bridge_enabled", False):
             return False
-        elif not _is_tab_bridge_origin(self.current_source(), getattr(self, "start_url", None)):
+        elif not _is_tab_bridge_origin(
+            self.current_source(), getattr(self, "start_url", None),
+            allow_insecure_http=bool(getattr(self, "allow_insecure_bridge_origin", False)),
+        ):
             return False
         try:
             core = self.edge.webview.CoreWebView2
@@ -1562,6 +1581,11 @@ class DefrostrBrowserFrame(ctk.CTkFrame):
                         js_focus = """
                         (function() {
                             var selectors = [
+                                '#right-panel #chat-input[contenteditable="true"]',
+                                '#right-panel #chat-input',
+                                '#right-panel textarea',
+                                'textarea[data-slot="base"]',
+                                'textarea[placeholder*="Ask anything" i]',
                                 '#prompt-textarea[contenteditable="true"]',
                                 '#prompt-textarea',
                                 'div.ProseMirror[contenteditable="true"]',
@@ -1689,6 +1713,11 @@ class DefrostrBrowserFrame(ctk.CTkFrame):
                                 }} catch(e) {{}}
                             }}
                             var selectors = [
+                                '#right-panel #chat-input[contenteditable="true"]',
+                                '#right-panel #chat-input',
+                                '#right-panel textarea',
+                                'textarea[data-slot="base"]',
+                                'textarea[placeholder*="Ask anything" i]',
                                 '#prompt-textarea[contenteditable="true"]',
                                 '#prompt-textarea',
                                 'div.ProseMirror[data-testid="chat-input"]',
@@ -1885,7 +1914,7 @@ class DefrostrBrowserFrame(ctk.CTkFrame):
                                 }}
 
                                 // Priority 1: High confidence testid, explicit Send aria-label, or submit type (ChatGPT, Claude, Gemini & Mammouth)
-                                var p1List = document.querySelectorAll('button[data-testid="send-button"], button[data-testid*="send"], button[data-testid*="submit"], button.send-button, button[aria-label="Send message"], button[aria-label="Send Message"], button[aria-label="Send prompt"], button[type="submit"]');
+                                var p1List = document.querySelectorAll('button[data-testid="send-button"], button[data-testid*="send"], button[data-testid*="submit"], button.send-button, button[aria-label="Send message"], button[aria-label="Send Message"], button[aria-label="Send prompt"], #send-button, button[type="submit"]');
                                 for (var p = 0; p < p1List.length; p++) {{
                                     var p1 = p1List[p];
                                     if (isNotBad(p1)) return p1;

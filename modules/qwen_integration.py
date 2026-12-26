@@ -305,7 +305,8 @@ def launch_qwen_terminal(workspace_path: str | None = None) -> dict[str, Any]:
         subprocess.Popen([wt, "-d", ws, exe], cwd=ws)
     elif os.name == "nt":
         pwsh = shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
-        subprocess.Popen([pwsh, "-NoExit", "-Command", f"& '{exe}'"], cwd=ws, creationflags=flags)
+        exe_ps = exe.replace("'", "''")
+        subprocess.Popen([pwsh, "-NoExit", "-Command", f"& '{exe_ps}'"], cwd=ws, creationflags=flags)
     else:
         subprocess.Popen([exe], cwd=ws)
     return {"status": "launched", "executable": exe, "workspace": ws}

@@ -22,6 +22,7 @@
     "ngrok_path": "ngrok",
     "cloudflare_custom_url": "",
     "ngrok_custom_url": "",
+    "public_mcp_url": "",
     "custom_public_url": "",
     "appearance_mode": "Dark",
     "modern_ui": true,
@@ -66,11 +67,20 @@
     "tool_allowlist": null,
     "max_result_chars": 20000,
     "structured_content": false,
-    "tool_listing": "compact"
+    "tool_listing": "compact",
+    "hub_include_shell": true
   },
   "modules": {
     "memory": {
-      "enabled": true
+      "enabled": true,
+      "user_char_limit": 1375,
+      "memory_char_limit": 2200,
+      "core_memory_dir": "./data/memory"
+    },
+    "skills": {
+      "enabled": true,
+      "mirror_markdown": true,
+      "dir": "./data/skills"
     },
     "tasks_kanban": {
       "enabled": true,
@@ -170,11 +180,30 @@
     "enabled": true,
     "start_page": "https://gemini.google.com/devmode?hl=en",
     "language": "en-US",
-    "user_data_dir": "./data/gemini_browser_profile"
+    "user_data_dir": "./data/gemini_browser_profile",
+    "devmode_app_name": ""
   },
   "agent_hub": {
     "enabled": false,
     "active": "",
     "agents": []
+  },
+  "comfyui": {
+    "url": "http://127.0.0.1:8188"
+  },
+  "workspace_ui": {
+    "selected_agent": "",
+    "agents": [
+      "buffy",
+      "hermes",
+      "agent-zero"
+    ],
+    "figures": {
+      "buffy": true,
+      "hermes": true,
+      "agent_zero": true
+    },
+    "done_retention_days": 30,
+    "manager_agent": ""
   }
 }

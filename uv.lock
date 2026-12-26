@@ -757,7 +757,7 @@ wheels = [
 
 [[package]]
 name = "defrostr"
-version = "0.9.7"
+version = "0.9.9-beta"
 source = { virtual = "." }
 dependencies = [
     { name = "customtkinter" },

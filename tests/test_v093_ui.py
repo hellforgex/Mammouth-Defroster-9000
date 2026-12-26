@@ -242,11 +242,11 @@ class TestTabControlHostWiring(_AppTestBase):
 class TestVersionAlignmentV093(unittest.TestCase):
     def test_version_alignment_v093(self):
         import server
-        self.assertEqual(gui.APP_VERSION, "v0.9.7")
-        self.assertIn("Defrostr (v0.9.7)", server.mcp.instructions or "")
-        self.assertIn('version = "0.9.7"', (SRC_DIR / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(gui.APP_VERSION, "v0.9.9-beta")
+        self.assertIn("Defrostr (v0.9.9-beta)", server.mcp.instructions or "")
+        self.assertIn('version = "0.9.9-beta"', (SRC_DIR / "pyproject.toml").read_text(encoding="utf-8"))
         build_bat = (SRC_DIR / "build.bat").read_text(encoding="utf-8")
-        self.assertIn("Defrostr-v0.9.7-windows-x64.zip", build_bat)
+        self.assertIn("Defrostr-v0.9.9-beta-windows-x64.zip", build_bat)
         self.assertIn("DEFROSTR_KEEP_RUNNING", build_bat)
         spec = (SRC_DIR / "Defrostr.spec").read_text(encoding="utf-8")
         self.assertIn("'modules.tab_control'", spec)

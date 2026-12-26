@@ -307,3 +307,153 @@ def memory_delete_clean(key: str) -> str:
     """Delete a persistent long-term memory entry by exact key."""
     return memory_delete(key=key)
 
+
+# ---------------------------------------------------------------------------
+# Hermes-style bounded core memory (USER.md & MEMORY.md)
+# ---------------------------------------------------------------------------
+import os as _os
+
+CORE_MEMORY_DIR = BASE_DIR / "data" / "memory"
+DEFAULT_USER_CHAR_LIMIT = 1375
+DEFAULT_MEMORY_CHAR_LIMIT = 2200
+_core_lock = threading.Lock()
+
+
+def _memory_section_cfg() -> dict[str, Any]:
+    try:
+        from config import load_config
+
+        cfg = load_config()
+        section = (cfg.get("modules") or {}).get("memory")
+        return section if isinstance(section, dict) else {}
+    except Exception:
+        return {}
+
+
+def resolve_core_memory_dir() -> Path:
+    if CORE_MEMORY_DIR != BASE_DIR / "data" / "memory":
+        return Path(CORE_MEMORY_DIR).resolve()
+    raw = str(_memory_section_cfg().get("core_memory_dir") or "").strip()
+    if raw:
+        p = Path(raw)
+        return p.resolve() if p.is_absolute() else (BASE_DIR / p).resolve()
+    return CORE_MEMORY_DIR.resolve()
+
+
+def _core_slot_meta(slot: str) -> tuple[str, Path, int]:
+    key = str(slot or "").strip().lower()
+    cfg = _memory_section_cfg()
+    root = resolve_core_memory_dir()
+    if key in ("user", "user.md"):
+        limit = max(100, int(cfg.get("user_char_limit") or DEFAULT_USER_CHAR_LIMIT))
+        return "user", root / "USER.md", limit
+    if key in ("memory", "memory.md", "core"):
+        limit = max(200, int(cfg.get("memory_char_limit") or DEFAULT_MEMORY_CHAR_LIMIT))
+        return "memory", root / "MEMORY.md", limit
+    raise ValueError(f"Unknown core memory slot '{slot}'. Valid: 'user', 'memory'.")
+
+
+def _read_text_safe(path: Path) -> str:
+    try:
+        if path.is_file():
+            return path.read_text(encoding="utf-8", errors="replace").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{_os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+        f.flush()
+        _os.fsync(f.fileno())
+    _os.replace(tmp, path)
+
+
+def core_memory_read(slot: str = "both") -> dict[str, Any]:
+    """Read frozen curated USER.md / MEMORY.md snapshots with character usage vs hard limits."""
+    clean = str(slot or "both").strip().lower()
+    with _core_lock:
+        if clean == "both":
+            _, u_path, u_lim = _core_slot_meta("user")
+            _, m_path, m_lim = _core_slot_meta("memory")
+            u_txt = _read_text_safe(u_path)
+            m_txt = _read_text_safe(m_path)
+            return {
+                "user": u_txt,
+                "user_chars": len(u_txt),
+                "user_limit": u_lim,
+                "memory": m_txt,
+                "memory_chars": len(m_txt),
+                "memory_limit": m_lim,
+            }
+        norm, path, limit = _core_slot_meta(clean)
+        txt = _read_text_safe(path)
+        return {
+            "slot": norm,
+            "content": txt,
+            "chars": len(txt),
+            "limit": limit,
+        }
+
+
+def core_memory_update(slot: str, content: str, mode: str = "replace") -> dict[str, Any]:
+    """Update USER.md or MEMORY.md atomically, failing closed if the hard char limit is exceeded.
+
+    Matches Hermes Agent's anti-bloat rule: never silently truncates text; the agent must
+    consolidate/prune entries or move details into the SQLite archive (`memory_save`).
+    """
+    try:
+        norm, path, limit = _core_slot_meta(slot)
+    except ValueError as exc:
+        return {"status": "error", "error": str(exc)}
+
+    act = str(mode or "replace").strip().lower()
+    incoming = str(content or "").replace("\r\n", "\n").strip()
+
+    with _core_lock:
+        current = _read_text_safe(path)
+        if act == "replace":
+            updated = incoming
+        elif act == "append":
+            if not incoming:
+                return {"status": "error", "error": "Content to append cannot be empty."}
+            updated = f"{current}\n- {incoming}" if current else f"- {incoming}"
+            if incoming.startswith(("- ", "* ", "#")):
+                updated = f"{current}\n{incoming}" if current else incoming
+        elif act == "remove_line":
+            if not incoming:
+                return {"status": "error", "error": "Specify text fragment of the line to remove."}
+            needle = incoming.lower()
+            kept = [ln for ln in current.splitlines() if needle not in ln.lower()]
+            if len(kept) == len(current.splitlines()):
+                return {"status": "error", "error": f"No line matching '{incoming[:80]}' found in {norm.upper()}.md."}
+            updated = "\n".join(kept).strip()
+        else:
+            return {"status": "error", "error": f"Unknown mode '{mode}'. Valid: 'replace', 'append', 'remove_line'."}
+
+        if len(updated) > limit:
+            return {
+                "status": "error",
+                "error": (
+                    f"{norm.upper()}.md limit exceeded ({len(updated)}/{limit} chars; "
+                    f"current {len(current)} chars). Consolidate or move details into the "
+                    f"searchable archive (memory_save) — nothing was truncated or saved."
+                ),
+                "slot": norm,
+                "current_chars": len(current),
+                "attempted_chars": len(updated),
+                "limit": limit,
+            }
+
+        _write_text_atomic(path, updated)
+    return {
+        "status": "saved",
+        "slot": norm,
+        "chars": len(updated),
+        "limit": limit,
+        "path": str(path),
+    }
+

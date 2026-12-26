@@ -31,7 +31,7 @@ OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 DRIVE_SCOPES = "https://www.googleapis.com/auth/drive"
 
 # Application identification for Defrostr
-DEFAULT_USER_AGENT = "Defrostr/0.9.7"
+DEFAULT_USER_AGENT = "Defrostr/0.9.9-beta"
 DEFAULT_CLIENT_ID = os.environ.get("DEFROSTR_GDRIVE_CLIENT_ID", "") or os.environ.get("DEFROSTER_GDRIVE_CLIENT_ID", "")
 DEFAULT_CLIENT_SECRET = os.environ.get("DEFROSTR_GDRIVE_CLIENT_SECRET", "") or os.environ.get("DEFROSTER_GDRIVE_CLIENT_SECRET", "")
 

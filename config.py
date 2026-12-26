@@ -69,6 +69,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "custom_public_url": "",
         "cloudflare_custom_url": "",
         "ngrok_custom_url": "",
+        "public_mcp_url": "",             # Last known public /mcp endpoint, reused across restarts so connectors stay valid
         "appearance_mode": "Dark",         # Options: "System", "Dark", "Light"
         "modern_ui": True,                 # v0.9.7: Modern WebView2 Cockpit Shell (False = classic Tkinter UI)
         "allow_admin_shell": False,        # Secure by Default: Read-Only shell commands only
@@ -90,14 +91,25 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "tool_allowlist": None,  # None uses profile defaults; [] disables all MCP tools.
         "max_result_chars": 20000,              # v0.9.6: tool answers above this are cut with an explicit truncated marker (0 = no cap)
         "structured_content": False,            # v0.9.6: also send MCP structuredContent (duplicates the JSON text; off saves ~50% of every dict answer)
-        "tool_listing": "compact"               # v0.9.6: "full" (legacy schemas) | "compact" (default, slim schemas) | "lazy" (catalog + execute + tab tools only)
+        "tool_listing": "compact",              # "full" | "compact" (default) | "lazy" | "hub" (task_board + knowledge_hub + catalog + execute + opt. shell)
+        "hub_include_shell": True               # In 'hub' mode, keep powershell_exec advertised separately for granular approval popups
     },
     "modules": {
 
         "memory": {
             "enabled": True,
+            "user_char_limit": 1375,
+            "memory_char_limit": 2200,
+            "core_memory_dir": "./data/memory",
             "name": "Persistent Long-Term Memory",
-            "description": "SQLite cross-session memory storage (save, recall, list, get, delete)."
+            "description": "Hermes-style bounded USER.md/MEMORY.md plus searchable SQLite archive."
+        },
+        "skills": {
+            "enabled": True,
+            "mirror_markdown": True,
+            "dir": "./data/skills",
+            "name": "Shared Agent Skills (Hermes-style)",
+            "description": "Reusable SKILL.md procedures with progressive disclosure shared across all harnesses."
         },
         "tasks_kanban": {
             "enabled": True,
@@ -234,7 +246,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "enabled": True,
         "start_page": "https://gemini.google.com/devmode?hl=en",
         "language": "en-US",
-        "user_data_dir": "./data/gemini_browser_profile"
+        "user_data_dir": "./data/gemini_browser_profile",
+        "devmode_app_name": ""        # Saved DevMode custom app name, re-selected automatically after restart
     },
     # Agent Hub: embed any self-hosted agent web UI (one isolated WebView2 profile per agent).
     # Entry shape: {"id", "name", "url", "enabled", "user_data_dir", "sign_in_command" (argv list,
@@ -243,6 +256,22 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "enabled": False,
         "active": "",
         "agents": []
+    },
+    # ComfyUI workspace link + auto-discovery (v0.9.8, no version bump)
+    "comfyui": {
+        "url": "http://127.0.0.1:8188"
+    },
+    # Workspace UI preferences (agent chat panel + manager pixel figure)
+    "workspace_ui": {
+        "selected_agent": "",
+        "agents": ["buffy", "hermes", "agent-zero"],
+        "figures": {
+            "buffy": True,
+            "hermes": True,
+            "agent_zero": True,
+        },
+        "done_retention_days": 30,
+        "manager_agent": ""
     }
 }
 
@@ -488,8 +517,8 @@ def _decrypt_dpapi(encrypted_str: str) -> str:
 
 
 def generate_secure_token() -> str:
-    """Generate a cryptographically secure 32-character hex authentication token."""
-    return "mc_" + secrets.token_hex(16)
+    """Generate a cryptographically secure 256-bit (64-hex-char) authentication token."""
+    return "mc_" + secrets.token_hex(32)
 
 
 def get_lan_ip() -> str:
@@ -512,7 +541,7 @@ _config_cache: dict[str, Any] | None = None
 _config_cache_stamp: tuple | None = None
 
 # Top-level sections that are merged key-by-key from config.json over DEFAULT_CONFIG.
-_MERGED_SECTIONS = ("server", "browser_agent", "mammouth_code", "embedded_browser", "chatgpt_browser", "claude_browser", "gemini_browser", "agent_hub")
+_MERGED_SECTIONS = ("server", "browser_agent", "mammouth_code", "embedded_browser", "chatgpt_browser", "claude_browser", "gemini_browser", "agent_hub", "workspace_ui", "comfyui")
 
 
 def _config_file_stamp() -> tuple | None:

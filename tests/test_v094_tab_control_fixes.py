@@ -383,10 +383,13 @@ class TestLateSendAndDelivery(_Scenario):
         self.assertTrue(self.hub.channel("chatgpt_web").fenced)
         listing = {t["target"]: t for t in self.hub.tabs_list()["tabs"]}
         self.assertTrue(listing["chatgpt_web"]["fenced"])
-        # no automatic retry: a new send is refused until the page was read
-        blocked = self.hub.tab_send("chatgpt_web", "again", wait=True, timeout_s=3)
-        self.assertEqual(blocked["error_code"], "tab_fenced")
-        self.assertEqual(page.submitted_texts, ["maybe"])
+        # No automatic retry of the old prompt: the next send reconciles the fence by reading the live page
+        # once, then sends only the fresh prompt.
+        page.scenario = ""
+        again = self.hub.tab_send("chatgpt_web", "again", wait=True, timeout_s=6)
+        self.assertEqual(again["status"], "success", again)
+        self.assertEqual(page.submitted_texts, ["maybe", "again"])
+        self.assertEqual(self.hub.channel("chatgpt_web").fenced, "")
 
     def test_tab_read_reconciles_the_fence(self):
         page = self.host.add("chatgpt_web")

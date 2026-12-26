@@ -2,20 +2,18 @@ import os
 import sys
 
 # Ensure Windows COM ApartmentState is STA before Tkinter or WebView2 initialization
-# and register explicit AppUserModelID so Windows Taskbar pins and displays the custom icon
+# and register explicit AppUserModelID so Windows Taskbar pins and displays the custom icon.
+# Use ole32.CoInitializeEx(STA) first (~1 ms) so an instant pure-Tkinter boot splash can appear
+# before the heavier .NET CLR / FastMCP / CustomTkinter imports run.
 if sys.platform == "win32":
     try:
         import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("defrostr.app")
+        ctypes.windll.ole32.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED (STA)
     except Exception:
         pass
-    try:
-        import clr
-        clr.AddReference("System.Threading")
-        from System.Threading import Thread, ApartmentState
-        Thread.CurrentThread.SetApartmentState(ApartmentState.STA)
-    except Exception:
-        pass
+
+APP_VERSION = "v0.9.9-beta"
 
 import re
 import copy
@@ -71,6 +69,211 @@ if (BASE_DIR / "mcpserv").exists() and str(BASE_DIR / "mcpserv") not in sys.path
 if (BASE_DIR / "modules").exists() and str(BASE_DIR / "modules") not in sys.path:
     sys.path.insert(0, str(BASE_DIR / "modules"))
 
+# Detect dedicated server / CLI mode before creating any GUI splash window
+is_server_binary = "server" in Path(sys.argv[0]).stem.lower()
+_IS_CLI_SERVER_MODE = (
+    is_server_binary
+    or "--server-only" in sys.argv
+    or "--cli" in sys.argv
+    or "--headless" in sys.argv
+)
+
+
+class _EarlyBootSplash:
+    """Zero-dependency pure-Tkinter splash shown in ~115 ms before heavy imports run."""
+
+    def __init__(self, version: str = APP_VERSION):
+        import tkinter as _tk
+
+        self._tk = _tk
+        self._closed = False
+        self.root = _tk.Tk()
+        self.root.title("Defrostr Loading...")
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.root.configure(bg="#000000")
+
+        width, height = 540, 326
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        x = max(0, (screen_w - width) // 2)
+        y = max(0, (screen_h - height) // 2)
+        self.root.geometry(f"{width}x{height}+{x}+{y}")
+
+        outer = _tk.Frame(self.root, bg="#05070B", highlightbackground="#1D3354", highlightthickness=1, bd=0)
+        outer.pack(fill="both", expand=True, padx=2, pady=2)
+
+        bar = _tk.Canvas(outer, height=4, highlightthickness=0, bd=0, bg="#05070B")
+        bar.pack(fill="x", padx=18, pady=(10, 0))
+        stops = ((56, 189, 248), (129, 140, 248), (249, 115, 22))
+        segs = 48
+        seg_w = 500.0 / segs
+        for i in range(segs):
+            t = i / max(1, segs - 1)
+            u, (c0, c1) = (t * 2.0, (stops[0], stops[1])) if t < 0.5 else ((t - 0.5) * 2.0, (stops[1], stops[2]))
+            r = int(c0[0] + (c1[0] - c0[0]) * u)
+            g = int(c0[1] + (c1[1] - c0[1]) * u)
+            b = int(c0[2] + (c1[2] - c0[2]) * u)
+            bar.create_rectangle(i * seg_w, 0, (i + 1) * seg_w + 1, 4, fill=f"#{r:02x}{g:02x}{b:02x}", outline="")
+
+        top_row = _tk.Frame(outer, bg="#05070B")
+        top_row.pack(fill="x", padx=22, pady=(14, 6))
+        _tk.Label(
+            top_row,
+            text="  ●  CRYO-EMBER BRIDGE  ",
+            font=("Segoe UI", 8, "bold"),
+            fg="#38BDF8",
+            bg="#08172B",
+            highlightbackground="#1D4ED8",
+            highlightthickness=1,
+            bd=0,
+        ).pack(side="left")
+        _tk.Label(
+            top_row,
+            text=f"  {version}  ",
+            font=("Segoe UI", 8, "bold"),
+            fg="#FB923C",
+            bg="#1C1006",
+            highlightbackground="#9A3412",
+            highlightthickness=1,
+            bd=0,
+        ).pack(side="right")
+
+        hero = _tk.Frame(outer, bg="#05070B")
+        hero.pack(fill="x", padx=24, pady=(12, 14))
+
+        icon_box = _tk.Frame(hero, width=84, height=84, bg="#0A0D14", highlightbackground="#2563EB", highlightthickness=1, bd=0)
+        icon_box.pack(side="left", padx=(0, 16))
+        icon_box.pack_propagate(False)
+        self._icon_ref = None
+        icon_shown = False
+        try:
+            for cand in (
+                BASE_DIR / "assets" / "icon.png",
+                BASE_DIR / "_internal" / "assets" / "icon.png",
+                Path(getattr(sys, "_MEIPASS", BASE_DIR)) / "assets" / "icon.png",
+                Path(__file__).parent / "assets" / "icon.png",
+            ):
+                if cand.exists():
+                    img = _tk.PhotoImage(file=str(cand))
+                    sub = max(1, max(img.width(), img.height()) // 72)
+                    if sub > 1:
+                        img = img.subsample(sub, sub)
+                    self._icon_ref = img
+                    _tk.Label(icon_box, image=img, bg="#0A0D14", bd=0).place(relx=0.5, rely=0.5, anchor="center")
+                    icon_shown = True
+                    break
+        except Exception:
+            icon_shown = False
+        if not icon_shown:
+            _tk.Label(icon_box, text="D", font=("Segoe UI", 26, "bold"), fg="#38BDF8", bg="#0A0D14").place(relx=0.5, rely=0.5, anchor="center")
+
+        title_col = _tk.Frame(hero, bg="#05070B")
+        title_col.pack(side="left", fill="both", expand=True, pady=6)
+        _tk.Label(title_col, text="DEFROSTR", font=("Segoe UI", 22, "bold"), fg="#F8FAFC", bg="#05070B", anchor="w").pack(anchor="w")
+        _tk.Label(title_col, text="Every AI. One Local Bridge. Zero Lock-In.", font=("Segoe UI", 9), fg="#94A3B8", bg="#05070B", anchor="w").pack(anchor="w", pady=(2, 6))
+        _tk.Label(title_col, text="ChatGPT  •  Claude  •  Gemini  •  Qwen  •  Agent Hub", font=("Segoe UI", 8, "bold"), fg="#7DD3FC", bg="#05070B", anchor="w").pack(anchor="w")
+
+        prog_card = _tk.Frame(outer, bg="#0A0D14", highlightbackground="#162032", highlightthickness=1, bd=0)
+        prog_card.pack(fill="x", padx=22, pady=(8, 12))
+
+        status_row = _tk.Frame(prog_card, bg="#0A0D14")
+        status_row.pack(fill="x", padx=14, pady=(12, 8))
+        self._lbl_status = _tk.Label(
+            status_row,
+            text="Starting Defrostr runtime...",
+            font=("Segoe UI", 9, "bold"),
+            fg="#38BDF8",
+            bg="#0A0D14",
+            anchor="w",
+        )
+        self._lbl_status.pack(side="left", fill="x", expand=True)
+        self._lbl_pct = _tk.Label(status_row, text="5%", font=("Segoe UI", 9, "bold"), fg="#FB923C", bg="#0A0D14", anchor="e")
+        self._lbl_pct.pack(side="right", padx=(8, 0))
+
+        self._prog_w = 464
+        self._prog = _tk.Canvas(prog_card, width=self._prog_w, height=7, highlightthickness=0, bd=0, bg="#0F172A")
+        self._prog.pack(fill="x", padx=14, pady=(0, 14))
+        self._prog_rect = self._prog.create_rectangle(0, 0, int(self._prog_w * 0.05), 7, fill="#38BDF8", outline="")
+
+        _tk.Label(
+            outer,
+            text="OAuth 2.1 + PKCE S256  •  DPAPI Encrypted Vault  •  Isolated WebView2 Profiles",
+            font=("Segoe UI", 8),
+            fg="#64748B",
+            bg="#05070B",
+        ).pack(side="bottom", pady=(0, 12))
+
+        try:
+            self.root.update()
+        except Exception:
+            pass
+
+    def set_progress(self, val: float, message: str):
+        if self._closed:
+            return
+        try:
+            clamped = max(0.0, min(1.0, float(val)))
+            self._lbl_status.configure(text=message)
+            self._lbl_pct.configure(text=f"{int(round(clamped * 100))}%", fg="#10B981" if clamped >= 0.99 else "#FB923C")
+            self._prog.coords(self._prog_rect, 0, 0, int(round(self._prog_w * clamped)), 7)
+            self._prog.itemconfigure(self._prog_rect, fill="#10B981" if clamped >= 0.99 else "#38BDF8")
+            self.root.update()
+        except Exception:
+            pass
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.root.attributes("-topmost", False)
+        except Exception:
+            pass
+        try:
+            self.root.withdraw()
+            self.root.update_idletasks()
+            self.root.destroy()
+        except Exception:
+            pass
+        try:
+            if self._tk._default_root is self.root:
+                self._tk._default_root = None
+        except Exception:
+            pass
+
+
+_EARLY_SPLASH: _EarlyBootSplash | None = None
+if __name__ == "__main__" and not _IS_CLI_SERVER_MODE:
+    try:
+        _EARLY_SPLASH = _EarlyBootSplash(APP_VERSION)
+    except Exception:
+        _EARLY_SPLASH = None
+
+
+def _boot_step(val: float, message: str):
+    if _EARLY_SPLASH is not None:
+        _EARLY_SPLASH.set_progress(val, message)
+
+
+def _close_boot_splash():
+    global _EARLY_SPLASH
+    if _EARLY_SPLASH is not None:
+        _EARLY_SPLASH.close()
+        _EARLY_SPLASH = None
+
+
+if sys.platform == "win32":
+    _boot_step(0.10, "Loading .NET & WebView2 runtime...")
+    try:
+        import clr
+        clr.AddReference("System.Threading")
+        from System.Threading import Thread, ApartmentState
+        Thread.CurrentThread.SetApartmentState(ApartmentState.STA)
+    except Exception:
+        pass
+
+_boot_step(0.18, "Loading configuration & security modules...")
 from config import (
     load_config,
     save_config,
@@ -80,7 +283,9 @@ from config import (
     _encrypt_dpapi,
     _decrypt_dpapi,
 )
+_boot_step(0.28, "Loading FastMCP server engine (first start takes longer)...")
 from server import build_app
+_boot_step(0.36, "Loading browser engine & cockpit modules...")
 from modules.embedded_browser import DefrostrBrowserFrame, MammouthBrowserFrame
 from modules.cockpit_bridge import CockpitBridge
 from modules.modern_cockpit import ModernCockpitFrame
@@ -238,6 +443,7 @@ if is_server_binary or "--server-only" in sys.argv or "--cli" in sys.argv or "--
     uvicorn.run(**uvicorn_kwargs)
     sys.exit(0)
 
+_boot_step(0.41, "Loading UI framework (CustomTkinter)...")
 import customtkinter as ctk
 import tkinter as tk
 from tkinter import messagebox, filedialog, simpledialog
@@ -277,7 +483,6 @@ THEME_TEXT_MUTED = ("#475569", "#94A3B8")         # Muted slate text
 THEME_CONSOLE_BG = "#020305"                      # True OLED console background
 
 HOSTS_FILE = BASE_DIR / "hosts.json"
-APP_VERSION = "v0.9.7"
 
 
 
@@ -618,6 +823,11 @@ _TAB_TARGET_SPECS: dict[str, tuple[str, str, str, str]] = {
     "mammouth_web": ("mammouth", "mammouth_browser", "Mammouth AI", "💬 Mammouth AI Web"),
 }
 
+# Built-in embedded chat apps that are addressable through chat tab control: target -> (app label, slug)
+_BUILTIN_TAB_TARGETS: dict[str, tuple[str, str]] = {
+    "buffy_web": ("Buffy", "buffy"),
+}
+
 STARTUP_TAB_VALUES = ("agent_hub", "default_chat", "dashboard")
 STARTUP_TAB_LABELS = {"agent_hub": "Agent Hub", "default_chat": "Default Chat Tab", "dashboard": "Dashboard"}
 
@@ -671,6 +881,12 @@ class CockpitTabHost:
         return (self.app.__dict__.get("config_data") or {}).get("agent_hub") or {}
 
     def _frame(self, target: str, create: bool = False):
+        builtin = _BUILTIN_TAB_TARGETS.get(target)
+        if builtin is not None:
+            getter = getattr(self.app, "_get_builtin_web_app_browser", None)
+            if not callable(getter):
+                return None
+            return getter(builtin[0], create=create)
         spec = _TAB_TARGET_SPECS.get(target)
         if spec is not None:
             if not self.app._is_provider_tab_enabled(spec[0]):
@@ -698,6 +914,13 @@ class CockpitTabHost:
                     "opened": bool(getattr(frame, "is_embedded", False)),
                     "active_agent": bool(current and current["id"] == agent["id"]),
                 })
+        builtin_frames = self.app.__dict__.get("_builtin_web_app_frames") or {}
+        for target, (label, _slug) in _BUILTIN_TAB_TARGETS.items():
+            if label not in getattr(self.app, "_BUILTIN_WEB_APPS", {}):
+                continue
+            frame = builtin_frames.get(label)
+            out.append({"target": target, "provider": label, "enabled": True,
+                        "opened": bool(getattr(frame, "is_embedded", False))})
         for target, (p_key, attr, label, _tab) in _TAB_TARGET_SPECS.items():
             if not self.app._is_provider_tab_enabled(p_key) or attr not in self.app.__dict__:
                 continue
@@ -707,6 +930,11 @@ class CockpitTabHost:
         return out
 
     def resolve_target(self, target: str) -> tuple[str | None, str]:
+        if target in _BUILTIN_TAB_TARGETS:
+            label, _slug = _BUILTIN_TAB_TARGETS[target]
+            if label not in getattr(self.app, "_BUILTIN_WEB_APPS", {}):
+                return None, f"The {label} chat app is not available."
+            return target, ""
         spec = _TAB_TARGET_SPECS.get(target)
         if spec is not None:
             p_key, attr, label, _tab = spec
@@ -736,6 +964,10 @@ class CockpitTabHost:
         restore = getattr(self.app, "_restore_window_for_task", None)
         if callable(restore):
             restore()
+        if target in _BUILTIN_TAB_TARGETS:
+            label, _slug = _BUILTIN_TAB_TARGETS[target]
+            self.app._select_nav_tab(label)
+            return
         spec = _TAB_TARGET_SPECS.get(target)
         if spec is not None:
             self.app._switch_to_chat_tab(spec[3])
@@ -749,7 +981,14 @@ class CockpitTabHost:
             if frame is None:
                 return False, "The tab is not available."
             self.app._wire_tab_bridge(frame, target)
-            if switch_tab or not getattr(frame, "is_embedded", False):
+            was_embedded = bool(getattr(frame, "is_embedded", False))
+            if not switch_tab and not was_embedded:
+                # Hidden restore/prepare must never change the visible tab or the active agent view.
+                prep = getattr(self.app, "_prepare_workspace_chat_tab", None)
+                if callable(prep):
+                    ok, err = prep(target)
+                    return bool(ok), str(err or "")
+            if switch_tab or not was_embedded:
                 self._switch_to(target)
             if not getattr(frame, "is_embedded", False):
                 frame.ensure_initialized()
@@ -816,6 +1055,36 @@ class CockpitTabHost:
             return str(self._ui(_run) or "")
         except Exception:
             return ""
+
+    def reload_tab(self, target: str) -> bool:
+        """Reload an embedded chat tab to recover from a hung or unreadable page."""
+        def _run() -> bool:
+            frame = self._frame(target, create=True)
+            if frame is None:
+                return False
+            try:
+                self.app._wire_tab_bridge(frame, target)
+            except Exception:
+                pass
+            if not getattr(frame, "is_embedded", False):
+                try:
+                    frame.ensure_initialized()
+                except Exception:
+                    return False
+            if not getattr(frame, "is_embedded", False):
+                return False
+            try:
+                reloader = getattr(frame, "reload", None)
+                if not callable(reloader):
+                    return False
+                reloader()
+                return True
+            except Exception:
+                return False
+        try:
+            return bool(self._ui(_run))
+        except Exception:
+            return False
 
 
 class HostDialog(ctk.CTkToplevel):
@@ -1126,7 +1395,7 @@ class _SeamlessTabview(ctk.CTkTabview):
 
 class SplashScreen(ctk.CTkToplevel):
     """OLED Cryo-Ember startup splash popup displayed during application initialization."""
-    def __init__(self, parent):
+    def __init__(self, parent, initial_progress: float = 0.45, initial_message: str = "Loading configuration and security credentials..."):
         super().__init__(parent)
         self.title("Defrostr Loading...")
         self.overrideredirect(True)
@@ -1267,9 +1536,10 @@ class SplashScreen(ctk.CTkToplevel):
         status_row = ctk.CTkFrame(prog_card, fg_color="transparent")
         status_row.pack(fill="x", padx=14, pady=(10, 6))
 
+        init_clamped = max(0.0, min(1.0, float(initial_progress)))
         self.lbl_status = ctk.CTkLabel(
             status_row,
-            text="Initializing FastMCP engine and security shield...",
+            text=initial_message,
             font=ctk.CTkFont(size=12, weight="bold"),
             text_color="#38BDF8",
             anchor="w"
@@ -1278,7 +1548,7 @@ class SplashScreen(ctk.CTkToplevel):
 
         self.lbl_pct = ctk.CTkLabel(
             status_row,
-            text="10%",
+            text=f"{int(round(init_clamped * 100))}%",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color="#FB923C",
             anchor="e"
@@ -1293,7 +1563,7 @@ class SplashScreen(ctk.CTkToplevel):
             fg_color="#0F172A"
         )
         self.progress.pack(fill="x", padx=14, pady=(0, 12))
-        self.progress.set(0.1)
+        self.progress.set(init_clamped)
 
         lbl_footer = ctk.CTkLabel(
             container,
@@ -1730,8 +2000,6 @@ class DefrostrControlCenter(ctk.CTk):
             pass
 
         try:
-            if self.splash:
-                self.splash.set_progress(0.25, "Loading configuration and security credentials...")
 
             self.config_data = load_config()
             self.appearance_mode = self.config_data.get("server", {}).get("appearance_mode", "Dark")
@@ -1777,10 +2045,12 @@ class DefrostrControlCenter(ctk.CTk):
             self.after(50, self._pump_bg_after_queue)
 
             if self.splash:
-                self.splash.set_progress(0.75, "Building desktop cockpit user interface...")
+                self.splash.set_progress(0.54, "Building desktop cockpit user interface...")
 
             self._build_ui()
+            self._splash_step(0.89, "Starting Tab Control & Task Scheduler...")
             self._init_tab_control()
+            self._schedule_done_card_cleanup()
             self._update_workspace_button_labels()
             self._update_screen_target_button_label()
             self._start_stats_timer()
@@ -1796,19 +2066,26 @@ class DefrostrControlCenter(ctk.CTk):
                 pass
 
             if self.splash:
-                self.splash.set_progress(1.0, "Ready! Starting Defrostr...")
+                self.splash.set_progress(0.93, "Opening cockpit shell...")
 
                 def finish_loading():
+                    self.deiconify()
+                    self.lift()
+                    self.focus_force()
                     if getattr(self, "splash", None) is not None:
                         try:
+                            self.splash.lift()
+                            self.splash.set_progress(0.95, "Starting Modern WebView2 cockpit...")
+                        except Exception:
+                            pass
+                    self._init_modern_shell()
+                    if getattr(self, "splash", None) is not None:
+                        try:
+                            self.splash.set_progress(1.0, "Ready!")
                             self.splash.close()
                         except Exception:
                             pass
                         self.splash = None
-                    self.deiconify()
-                    self.lift()
-                    self.focus_force()
-                    self._init_modern_shell()
                     if "--autostart" in sys.argv or self.config_data.get("server", {}).get("auto_start_server", True):
                         self.after(200, self._start_server)
                     if self.config_data.get("server", {}).get("auto_check_updates", True):
@@ -1818,7 +2095,7 @@ class DefrostrControlCenter(ctk.CTk):
                     else:
                         self._schedule_startup_tab(550)
 
-                self.after(350, finish_loading)
+                self.after(120, finish_loading)
             else:
                 self.deiconify()
                 self._init_modern_shell()
@@ -1885,6 +2162,14 @@ class DefrostrControlCenter(ctk.CTk):
         f_logger = logging.getLogger("fastmcp")
         f_logger.setLevel(logging.INFO)
         f_logger.addHandler(handler)
+
+    def _splash_step(self, val: float, message: str):
+        splash = self.__dict__.get("splash")
+        if splash is not None:
+            try:
+                splash.set_progress(val, message)
+            except Exception:
+                pass
 
     def _build_ui(self):
         # 1. Top Hero Header Banner (Mammouth Deep Slate #0F172A)
@@ -2130,8 +2415,10 @@ class DefrostrControlCenter(ctk.CTk):
         self._modern_rail_collapsed = False
         self._modern_last_size = (0, 0)
         self._cockpit_bridge = CockpitBridge(self)
+        self._cockpit_bridge.start_comfyui_discovery_async()
         self.modern_shell = ModernCockpitFrame(self, bridge=self._cockpit_bridge, log_cb=self._log)
 
+        self._splash_step(0.55, "Building navigation rail...")
         self._build_sidebar(body_container)
 
         self.content_area = ctk.CTkFrame(body_container, fg_color=THEME_BG, corner_radius=0)
@@ -2177,16 +2464,26 @@ class DefrostrControlCenter(ctk.CTk):
             except Exception:
                 pass
 
+        self._splash_step(0.58, "Building Dashboard & Live Console...")
         self._setup_builtin_web_app_tabs()
         self._setup_dashboard_tab()
+        self._splash_step(0.62, "Building Mammouth Code CLI tab...")
         self._setup_mammouth_code_tab()
+        self._splash_step(0.66, "Building Capabilities (15 modules)...")
         self._setup_skills_tab()
+        self._splash_step(0.72, "Building Memory Vault...")
         self._setup_memory_tab()
+        self._splash_step(0.75, "Building Prompt Catalog...")
         self._setup_prompts_tab()
+        self._splash_step(0.78, "Building Tasks & Automation...")
         self._setup_tasks_tab()
+        self._splash_step(0.81, "Building SSH Fleet & PuTTY Manager...")
         self._setup_hosts_tab()
+        self._splash_step(0.83, "Building Security tab...")
         self._setup_security_tab()
+        self._splash_step(0.85, "Building Settings tab...")
         self._setup_settings_tab()
+        self._splash_step(0.87, "Preparing AI browser tabs...")
         self._setup_agent_hub_tab()
         self._setup_chatgpt_tab()
         self._setup_claude_tab()
@@ -2411,6 +2708,7 @@ class DefrostrControlCenter(ctk.CTk):
         "Mistral Vibe Code Web": ("mistral", "https://chat.mistral.ai/work"),
         "Grok": ("grok", "https://grok.com/"),
         "HuggingChat": ("huggingchat", "https://huggingface.co/chat/"),
+        "Buffy": ("buffy", "https://freebuff.com/?mode=buffy"),
     }
 
     def _setup_builtin_web_app_tabs(self):
@@ -2420,6 +2718,37 @@ class DefrostrControlCenter(ctk.CTk):
             tab.configure(fg_color=THEME_BG)
             self._builtin_web_app_tabs[label] = tab
         self._builtin_web_app_frames = {}
+
+    def _get_builtin_web_app_browser(self, label: str, create: bool = False):
+        """Browser frame of a built-in embedded chat app (created lazily when create=True)."""
+        if label not in self._BUILTIN_WEB_APPS or label in self._hidden_shortcuts():
+            return None
+        tabs = self.__dict__.get("_builtin_web_app_tabs")
+        frames = self.__dict__.get("_builtin_web_app_frames")
+        if tabs is None or frames is None or label not in tabs:
+            return None
+        if label in frames:
+            return frames[label]
+        if not create:
+            return None
+        key, url = self._BUILTIN_WEB_APPS[label]
+        frame = DefrostrBrowserFrame(
+            tabs[label],
+            get_mcp_url_cb=self._calculate_active_endpoint_url,
+            start_url=url,
+            profile_dir=str(BASE_DIR / "data" / "web_app_profiles" / key),
+            screenshot_cb=self._take_and_copy_screenshot,
+            zen_toggle_cb=self.toggle_zen_mode,
+            brand_name=label,
+            embedded_only=True,
+            log_cb=self._log,
+        )
+        frame.pack(fill="both", expand=True)
+        frames[label] = frame
+        for target, (app_label, _slug) in _BUILTIN_TAB_TARGETS.items():
+            if app_label == label:
+                self._wire_tab_bridge(frame, target)
+        return frame
 
     def _update_builtin_web_apps(self, current_tab: str):
         tabs = self.__dict__.get("_builtin_web_app_tabs")
@@ -2431,22 +2760,9 @@ class DefrostrControlCenter(ctk.CTk):
                 frame.set_tab_visible(False)
         if current_tab not in tabs or current_tab in self._hidden_shortcuts():
             return
-        if current_tab not in frames:
-            key, url = self._BUILTIN_WEB_APPS[current_tab]
-            frame = DefrostrBrowserFrame(
-                tabs[current_tab],
-                get_mcp_url_cb=self._calculate_active_endpoint_url,
-                start_url=url,
-                profile_dir=str(BASE_DIR / "data" / "web_app_profiles" / key),
-                screenshot_cb=self._take_and_copy_screenshot,
-                zen_toggle_cb=self.toggle_zen_mode,
-                brand_name=current_tab,
-                embedded_only=True,
-                log_cb=self._log,
-            )
-            frame.pack(fill="both", expand=True)
-            frames[current_tab] = frame
-        frame = frames[current_tab]
+        frame = self._get_builtin_web_app_browser(current_tab, create=True)
+        if frame is None:
+            return
         frame.ensure_initialized()
         frame.set_tab_visible(True)
     _ESSENTIAL_SECTIONS = frozenset({"📊 Dashboard & Live Console", "⚙️ Settings", "🛡️ Security"})
@@ -3249,6 +3565,7 @@ class DefrostrControlCenter(ctk.CTk):
             composer_selector=agent.get("composer_selector", ""),
             send_selector=agent.get("send_selector", ""),
             response_selector=agent.get("response_selector", ""),
+            allow_insecure_bridge_origin=(agent["type"] == "agent"),
         )
         browsers[agent_id] = br
         self._agent_hub_frame_types[agent_id] = agent["type"]
@@ -4412,6 +4729,42 @@ class DefrostrControlCenter(ctk.CTk):
         if hasattr(self, "btn_header_screen"):
             self.btn_header_screen.configure(text="📸 Screenshot (Ctrl+V)", fg_color=THEME_BTN_SEC_BG)
 
+    def _prepare_workspace_chat_tab(self, target: str) -> tuple[bool, str]:
+        """Open a chat tab in the background (hidden) for the Workspace chat panel without changing views."""
+        t = str(target or "").strip().lower()
+        frame = None
+        if t == "buffy_web":
+            frame = self._get_builtin_web_app_browser("Buffy", create=True)
+        elif t.startswith("agent_web:"):
+            aid = t.split(":", 1)[1]
+            frame = self._get_agent_hub_browser(aid, create=True)
+        else:
+            spec = _TAB_TARGET_SPECS.get(t)
+            if spec is not None and self._is_provider_tab_enabled(spec[0]):
+                frame = self.__dict__.get(spec[1])
+        if frame is None:
+            return False, "The chat tab is not available."
+        self._wire_tab_bridge(frame, t)
+        was_embedded = bool(getattr(frame, "is_embedded", False))
+        if not was_embedded:
+            try:
+                if not frame.winfo_manager():
+                    frame.pack(fill="both", expand=True, padx=0, pady=0)
+            except Exception:
+                pass
+            try:
+                frame.ensure_initialized()
+            except Exception as ex:
+                return False, f"The chat tab could not start ({type(ex).__name__})."
+        if not getattr(frame, "is_embedded", False):
+            return False, "The embedded browser could not be initialized."
+        if not was_embedded:
+            try:
+                frame.set_tab_visible(False)
+            except Exception:
+                pass
+        return True, ""
+
     def _switch_to_chat_tab(self, tab_key: str):
         self.active_chat_tab_key = tab_key
         if tab_key == AGENT_HUB_TAB_KEY and self.__dict__.get("agent_hub_current_id"):
@@ -4509,6 +4862,9 @@ class DefrostrControlCenter(ctk.CTk):
         for agent in agent_hub_enabled_agents(hub) if hub["enabled"] else ():
             frame = self.__dict__.get("agent_hub_browsers", {}).get(agent["id"])
             self._wire_tab_bridge(frame, f"agent_web:{agent['id']}")
+        builtin_frames = self.__dict__.get("_builtin_web_app_frames") or {}
+        for target, (label, _slug) in _BUILTIN_TAB_TARGETS.items():
+            self._wire_tab_bridge(builtin_frames.get(label), target)
 
     def _auto_track_chat_tasks_enabled(self) -> bool:
         mods = (self.__dict__.get("config_data") or {}).get("modules") or {}
@@ -4521,6 +4877,43 @@ class DefrostrControlCenter(ctk.CTk):
         if os.environ.get("DEFROSTR_TEST_ISOLATION") == "1" and not self.__dict__.get("_allow_kanban_track_in_tests", False):
             return False
         return True
+
+    def _done_retention_days(self) -> int:
+        try:
+            from modules.tasks_kanban import normalize_done_retention_days
+
+            ws = (self.__dict__.get("config_data") or {}).get("workspace_ui") or {}
+            return normalize_done_retention_days(ws.get("done_retention_days"))
+        except Exception:
+            return 30
+
+    def _auto_cleanup_done_cards(self) -> int:
+        """Remove done cards older than the configured Workspace retention (0 = never)."""
+        try:
+            from modules.tasks_kanban import auto_cleanup_completed
+
+            return int(auto_cleanup_completed(self._done_retention_days()))
+        except Exception as ex:
+            logger.debug("Done-card auto cleanup skipped: %s", ex)
+            return 0
+
+    def _schedule_done_card_cleanup(self, delay_ms: int = 3000):
+        """Run done-card cleanup at startup and then once per hour."""
+        try:
+            if self.__dict__.get("_is_destroyed", False) or "tk" not in self.__dict__ or not self.tk:
+                return
+            self.after(delay_ms, self._done_cleanup_tick)
+        except Exception:
+            pass
+
+    def _done_cleanup_tick(self):
+        self._auto_cleanup_done_cards()
+        if self.__dict__.get("_is_destroyed", False) or "tk" not in self.__dict__ or not self.tk:
+            return
+        try:
+            self.after(3600000, self._done_cleanup_tick)
+        except Exception:
+            pass
 
     def _on_kanban_changed(self):
         if self.__dict__.get("_is_destroyed", False) or "tk" not in self.__dict__ or not self.tk:
@@ -4543,9 +4936,58 @@ class DefrostrControlCenter(ctk.CTk):
         if not self._kanban_tracking_allowed():
             return
         try:
-            from modules.tasks_kanban import record_chat_task_finished, record_chat_task_started
+            from modules.tasks_kanban import discard_chat_task, record_chat_task_finished, record_chat_task_started
 
-            if phase == "queued":
+            origin = str(getattr(req, "origin", "") or "")
+            request_id = str(getattr(req, "id", "") or "")
+            if origin == "workspace_chat" and phase == "finished" and str(getattr(req, "status", "") or "") != "done":
+                code = str(getattr(req, "error_code", "") or "")
+                err_text = str(getattr(req, "error", "") or code)
+                hard_failed = code in ("llm_unavailable", "llm_gone", "mcp_unavailable")
+                if not hard_failed:
+                    try:
+                        from modules.cockpit_bridge import classify_blocked_summary
+
+                        hard_failed = classify_blocked_summary(err_text) == "failed"
+                    except Exception:
+                        hard_failed = False
+                if not hard_failed and code in (
+                    "unsupported_page", "stale_in_flight", "timeout", "tab_busy", "bridge_not_ready",
+                    "composer_not_found", "tab_unavailable", "tab_fenced", "navigated",
+                ):
+                    discard_chat_task(request_id)
+                    return
+            if phase == "checkup":
+                # The 300 s checkup found the agent still working (again): leave blocked and keep the card running.
+                count = int(getattr(req, "checkups", 0) or 0)
+                said = str(getattr(req, "last_said", "") or "").strip()
+                summary = f"Still working (checkup #{count}) — agent still active"
+                if said:
+                    summary = f"Still working (checkup #{count}) — last said: {said[:150]}"
+                record_chat_task_started(
+                    target=str(getattr(req, "target", "") or ""),
+                    prompt=str(getattr(req, "prompt", "") or ""),
+                    source="tab_control",
+                    request_id=request_id,
+                    status="in_progress",
+                    result_summary=summary,
+                )
+            elif phase == "blocked":
+                # The agent needs the user's confirmation/approval: the only automatic path to a blocked card.
+                count = int(getattr(req, "checkups", 0) or 0)
+                said = str(getattr(req, "last_said", "") or "").strip()
+                summary = "Needs your confirmation/approval in the agent chat"
+                if said:
+                    summary += f" — last said: {said[:150]}"
+                record_chat_task_started(
+                    target=str(getattr(req, "target", "") or ""),
+                    prompt=str(getattr(req, "prompt", "") or ""),
+                    source="tab_control",
+                    request_id=request_id,
+                    status="blocked",
+                    result_summary=summary,
+                )
+            elif phase == "queued":
                 record_chat_task_started(
                     target=str(getattr(req, "target", "") or ""),
                     prompt=str(getattr(req, "prompt", "") or ""),
@@ -4602,7 +5044,186 @@ class DefrostrControlCenter(ctk.CTk):
             self._kanban_listener_registered = True
         except Exception:
             pass
+        try:
+            if self._kanban_tracking_allowed():
+                from modules.tasks_kanban import discard_stale_chat_tasks
+
+                removed = int(discard_stale_chat_tasks() or 0)
+                if removed and hasattr(self, "_log"):
+                    self._log(f"[WORKSPACE] Cleared {removed} stale chat task card(s) left by the previous session.")
+        except Exception:
+            pass
         self._refresh_tab_bridges()
+
+    def _startup_restore_targets(self) -> list[str]:
+        """Agent tabs whose MCP/web connection is restored automatically after the server is live."""
+        cfg = self.__dict__.get("config_data") or {}
+        mods = cfg.get("modules") or {}
+        if not bool((mods.get("tab_control") or {}).get("enabled", False)):
+            return []
+        targets: list[str] = []
+        try:
+            if self._is_provider_tab_enabled("gemini"):
+                targets.append("gemini_web")
+        except Exception:
+            pass
+        try:
+            from modules.cockpit_bridge import _workspace_agents_from_cfg
+
+            for agent in _workspace_agents_from_cfg(cfg, self):
+                target = str(agent.get("target") or "").strip().lower()
+                if target and target not in targets:
+                    targets.append(target)
+        except Exception:
+            pass
+        if len(targets) <= 1:
+            # Fallback when the Workspace agent helper is unavailable: enabled Hub agents + Buffy.
+            try:
+                if self._is_provider_tab_enabled("agent_hub"):
+                    for agent in (cfg.get("agent_hub") or {}).get("agents") or []:
+                        if isinstance(agent, dict) and agent.get("enabled", True) and agent.get("type", "agent") == "agent":
+                            aid = str(agent.get("id") or "").strip().lower()
+                            if aid:
+                                target = f"agent_web:{aid}"
+                                if target not in targets:
+                                    targets.append(target)
+                if "buffy_web" not in targets and "Buffy" in getattr(self, "_BUILTIN_WEB_APPS", {}):
+                    targets.append("buffy_web")
+            except Exception:
+                pass
+        return targets
+
+    def _remember_gemini_devmode_app(self, name: str) -> None:
+        """Persist the Gemini DevMode custom app that was selected manually once, so it is reused after restarts."""
+        clean = str(name or "").strip()[:80]
+        cfg = self.__dict__.get("config_data")
+        if not clean or not isinstance(cfg, dict):
+            return
+        gm = cfg.setdefault("gemini_browser", {})
+        if not isinstance(gm, dict):
+            return
+        if str(gm.get("devmode_app_name") or "") == clean:
+            return
+        gm["devmode_app_name"] = clean
+        try:
+            save_config(cfg)
+        except Exception:
+            pass
+
+    def _persist_public_mcp_url(self, url: str | None = None) -> str:
+        """Persist the canonical public /mcp URL so the embedded tabs' connector endpoint stays the same."""
+        cfg = self.__dict__.get("config_data")
+        if not isinstance(cfg, dict):
+            return ""
+        if url is None:
+            try:
+                url, _live = self._resolve_connector_mcp_url()
+            except Exception:
+                url = ""
+        clean = str(url or "").strip().rstrip("/")
+        low = clean.lower()
+        if (not clean.startswith("https://")) or "[" in clean or "your-" in low:
+            return ""
+        server_cfg = cfg.setdefault("server", {})
+        if not isinstance(server_cfg, dict):
+            return ""
+        if str(server_cfg.get("public_mcp_url") or "") != clean:
+            server_cfg["public_mcp_url"] = clean
+            try:
+                save_config(cfg)
+            except Exception:
+                pass
+        return clean
+
+    def _wait_for_mcp_endpoint_ready(self, port: int, timeout_s: float = 25.0) -> bool:
+        """Wait (bounded) until the local MCP server answers and the configured tunnel is active."""
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        server_up = False
+        while True:
+            if self.__dict__.get("_is_destroyed", False) or not getattr(self, "is_server_running", False):
+                return False
+            if not server_up:
+                try:
+                    with socket.create_connection(("127.0.0.1", int(port)), timeout=0.3):
+                        server_up = True
+                except OSError:
+                    pass
+            if server_up:
+                server_cfg = (self.__dict__.get("config_data") or {}).get("server") or {}
+                auto_tunnel = bool(server_cfg.get("auto_tunnel", False))
+                mode = str(server_cfg.get("tunnel_mode") or "Tailscale Funnel")
+                tunnel_ready = True
+                if auto_tunnel:
+                    if mode == "Tailscale Funnel":
+                        tunnel_ready = bool(self.__dict__.get("_funnel_active", False))
+                    elif mode in ("Cloudflare Tunnel", "Serveo (Public SSH Tunnel)", "ngrok"):
+                        tunnel_ready = bool(self.__dict__.get("dynamic_tunnel_url")) or bool(
+                            server_cfg.get("cloudflare_custom_url") or server_cfg.get("ngrok_custom_url")
+                        )
+                if tunnel_ready:
+                    return True
+            if time.monotonic() >= deadline:
+                return server_up
+            time.sleep(0.25)
+
+    def _schedule_startup_tab_restore(self) -> None:
+        """Once the MCP server and tunnel are live, reconnect the configured agent tabs automatically."""
+        if self.__dict__.get("_is_destroyed", False) or self.__dict__.get("_tab_restore_started", False):
+            return
+        if not getattr(self, "is_server_running", False):
+            return
+        self._tab_restore_started = True
+        app = self
+        try:
+            port = int(((app.__dict__.get("config_data") or {}).get("server") or {}).get("port", 8742))
+        except (TypeError, ValueError):
+            port = 8742
+
+        def worker():
+            try:
+                app._wait_for_mcp_endpoint_ready(port, timeout_s=25.0)
+                if app.__dict__.get("_is_destroyed", False):
+                    return
+                try:
+                    app.after(0, app._persist_public_mcp_url)
+                except Exception:
+                    pass
+                if not app._tab_control_enabled():
+                    return
+                targets = app._startup_restore_targets()
+                if not targets:
+                    return
+                hub = get_tab_control_hub()
+                if hub.host is None:
+                    return
+                gm_cfg = (app.__dict__.get("config_data") or {}).get("gemini_browser") or {}
+                app_name = str(gm_cfg.get("devmode_app_name") or "")
+                res = hub.restore_tabs(targets, gemini_app_name=app_name)
+                results = res.get("results") if isinstance(res, dict) else {}
+                ok_targets = [t for t, r in (results or {}).items() if isinstance(r, dict) and r.get("ok")]
+                bad_targets = [t for t, r in (results or {}).items() if not (isinstance(r, dict) and r.get("ok"))]
+                conn_app = str((res or {}).get("connector_app") or "").strip()
+                if conn_app:
+                    try:
+                        app.after(0, app._remember_gemini_devmode_app, conn_app)
+                    except Exception:
+                        pass
+                msg = f"[RECONNECT] Agent tabs restored: {', '.join(ok_targets) or 'none'}"
+                if bad_targets:
+                    msg += f" (not ready: {', '.join(bad_targets)})"
+                if conn_app:
+                    msg += f"; Gemini connector: {conn_app}"
+                try:
+                    app.after(0, app._log, msg)
+                except Exception:
+                    pass
+            except Exception as ex:
+                try:
+                    app.after(0, app._log, f"[RECONNECT] Startup tab restore skipped: {type(ex).__name__}: {ex}")
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True, name="StartupTabRestore").start()
 
     def _switch_to_active_chat_tab(self):
         active_key = self._get_active_chat_tab_key()
@@ -5928,6 +6549,7 @@ class DefrostrControlCenter(ctk.CTk):
             self.scheduler_engine.register_handler("chatgpt_web", self._on_trigger_chatgpt_web_task)
             self.scheduler_engine.register_handler("claude_web", self._on_trigger_claude_web_task)
             self.scheduler_engine.register_handler("gemini_web", self._on_trigger_gemini_web_task)
+            self.scheduler_engine.register_handler("buffy_web", self._on_trigger_buffy_web_task)
             self.scheduler_engine.register_handler("agent_web", self._on_trigger_agent_web_task)
             self.scheduler_engine.register_handler("mammouth_code", self._on_trigger_mammouth_code_task)
             self.scheduler_engine.register_handler("powershell", self._on_trigger_powershell_task)
@@ -6043,6 +6665,22 @@ class DefrostrControlCenter(ctk.CTk):
     def _on_trigger_gemini_web_task(self, task: dict[str, Any]) -> str:
         """Trigger handler: Injects prompt into the embedded Gemini Web chat."""
         return self._dispatch_web_chat_task(task, "gemini_browser", self._switch_to_gemini_tab, "Gemini Web")
+
+    def _get_buffy_web_browser(self):
+        br = self._get_builtin_web_app_browser("Buffy", create=True)
+        if br is not None and hasattr(br, "ensure_initialized") and not getattr(br, "is_embedded", False):
+            try:
+                br.ensure_initialized()
+            except Exception:
+                pass
+        return br
+
+    def _switch_to_buffy_tab(self):
+        self._select_nav_tab("Buffy")
+
+    def _on_trigger_buffy_web_task(self, task: dict[str, Any]) -> str:
+        """Trigger handler: Injects prompt into the embedded Buffy chat app."""
+        return self._dispatch_web_chat_task(task, self._get_buffy_web_browser, self._switch_to_buffy_tab, "Buffy")
 
     def _on_trigger_agent_web_task(self, task: dict[str, Any]) -> str:
         """Trigger handler: Injects prompt into an Agent Hub agent ('agent_web' = active agent, 'agent_web:<id>' = pinned)."""
@@ -6481,6 +7119,7 @@ class DefrostrControlCenter(ctk.CTk):
                 "chatgpt_web": ("🤖 ChatGPT Web", ("#ECFDF5", "#122B24"), ("#059669", "#10B981")),
                 "claude_web": ("🟠 Claude Web", ("#FFF7ED", "#2D1E18"), ("#C2410C", "#E07A5F")),
                 "gemini_web": ("✨ Gemini Web", ("#EFF6FF", "#162033"), ("#1D4ED8", "#60A5FA")),
+                "buffy_web": ("Buffy", ("#FDF2F8", "#2A1322"), ("#DB2777", "#F472B6")),
                 "agent_web": ("🧭 Agent Hub", ("#F0FDFA", "#13302C"), ("#0F766E", "#2DD4BF")),
                 "mammouth_web": ("💬 Mammouth AI Web", ("#FFF7ED", "#1F130B"), ("#EA580C", "#FB923C")),
                 "mammouth_code": ("💻 Mammouth Code", ("#FEF3C7", "#1F1809"), ("#D97706", "#FBBF24")),
@@ -6821,6 +7460,7 @@ class DefrostrControlCenter(ctk.CTk):
                         "chatgpt_web": "🤖 ChatGPT Web Chat",
                         "claude_web": "🟠 Claude Web Chat",
                         "gemini_web": "✨ Gemini Web Chat",
+                        "buffy_web": "Buffy",
                         "agent_web": "🧭 Agent Hub Chat",
                         "mammouth_web": "💬 Mammouth AI Web Chat",
                         "mammouth_code": "💻 Mammouth Code CLI",
@@ -6831,6 +7471,7 @@ class DefrostrControlCenter(ctk.CTk):
                         "🤖 ChatGPT Web": "🤖 ChatGPT Web Chat",
                         "🟠 Claude Web": "🟠 Claude Web Chat",
                         "✨ Gemini Web": "✨ Gemini Web Chat",
+                        "Buffy": "Buffy",
                         AGENT_HUB_TAB_KEY: "🧭 Agent Hub Chat",
                     }.get(self._get_active_chat_tab_key(), "💬 Mammouth AI Web Chat")
                     raw_tgt = p.get("target", "mammouth_web")
@@ -6879,6 +7520,7 @@ class DefrostrControlCenter(ctk.CTk):
             "🟠 Claude Web Chat",
             "✨ Gemini Web Chat",
             "💬 Mammouth AI Web Chat",
+            "Buffy",
             "💻 Mammouth Code CLI",
             "⚡ PowerShell",
             "🔔 Notification"
@@ -6891,6 +7533,7 @@ class DefrostrControlCenter(ctk.CTk):
             "🤖 ChatGPT Web": "🤖 ChatGPT Web Chat",
             "🟠 Claude Web": "🟠 Claude Web Chat",
             "✨ Gemini Web": "✨ Gemini Web Chat",
+            "Buffy": "Buffy",
             AGENT_HUB_TAB_KEY: "🧭 Agent Hub Chat" if agent_target_map else "💬 Mammouth AI Web Chat",
         }.get(self._get_active_chat_tab_key(), "💬 Mammouth AI Web Chat"))
         menu_target.pack(fill="x", pady=(2, 0))
@@ -6947,6 +7590,7 @@ class DefrostrControlCenter(ctk.CTk):
                 "🟠 Claude Web Chat": "claude_web",
                 "✨ Gemini Web Chat": "gemini_web",
                 "💬 Mammouth AI Web Chat": "mammouth_web",
+                "Buffy": "buffy_web",
                 "💻 Mammouth Code CLI": "mammouth_code",
                 "⚡ PowerShell": "powershell",
                 "🔔 Notification": "notification"
@@ -7290,6 +7934,9 @@ class DefrostrControlCenter(ctk.CTk):
             )
             if ts_domain:
                 return f"{ts_domain}{path}"
+            stored = str(cfg.get("public_mcp_url") or "").strip()
+            if stored.startswith("https://") and "[" not in stored:
+                return stored if stored.rstrip("/").endswith(path) else stored.rstrip("/") + path
             return f"https://[your-tailscale-node].ts.net{path}"
 
         elif mode == "Serveo (Public SSH Tunnel)":
@@ -8152,8 +8799,14 @@ class DefrostrControlCenter(ctk.CTk):
         url = (
             getattr(self, "dynamic_tunnel_url", None)
             or resolve_public_tunnel_url(endpoint_path="/mcp")
-            or resolve_active_server_url(target_cloud=False, endpoint_path="/mcp")
+            or ""
         )
+        if not url:
+            stored = str(((self.__dict__.get("config_data") or {}).get("server") or {}).get("public_mcp_url") or "").strip()
+            if stored.startswith("https://") and "[" not in stored and "your-" not in stored.lower():
+                url = stored
+        if not url:
+            url = resolve_active_server_url(target_cloud=False, endpoint_path="/mcp")
         if url:
             clean = url.rstrip("/")
             if clean.endswith("/sse"):
@@ -10554,6 +11207,10 @@ class DefrostrControlCenter(ctk.CTk):
             self._refresh_all_endpoint_labels()
             self._log(f"Server is LIVE! Active Endpoint: {self._calculate_active_endpoint_url()}")
             self._push_modern_state()
+            try:
+                self._schedule_startup_tab_restore()
+            except Exception:
+                pass
             if time.time() < float(self.__dict__.get("_startup_view_lock_until", 0.0) or 0.0):
                 # The configured startup tab (e.g. Agent Hub) wins over the auto-open of the first server start
                 self._startup_view_lock_until = 0.0
@@ -10653,6 +11310,10 @@ class DefrostrControlCenter(ctk.CTk):
                         from modules.claude_code import save_active_tunnel_info, get_tailscale_public_domain
                         ts_url = get_tailscale_public_domain(ts_path)
                         save_active_tunnel_info(ts_url, "Tailscale Funnel")
+                    except Exception:
+                        pass
+                    try:
+                        self.after(0, self._persist_public_mcp_url)
                     except Exception:
                         pass
                     self.after(0, self._refresh_all_endpoint_labels)
@@ -10884,6 +11545,7 @@ class DefrostrControlCenter(ctk.CTk):
             return
         self.is_server_running = False
         self.server_start_time = None
+        self._tab_restore_started = False
         self.status_badge.configure(text="● Server Stopped", text_color="#EF4444")
         self.btn_toggle_server.configure(text="▶ START SERVER", fg_color=("#059669", "#10B981"), hover_color=("#047857", "#059669"))
         self._log("Server shutdown complete.")
@@ -11109,9 +11771,12 @@ MammouthControlCenter = DefrostrControlCenter
 
 def main():
     try:
+        _boot_step(0.44, "Creating cockpit window...")
+        _close_boot_splash()
         app = DefrostrControlCenter()
         app.mainloop()
     except Exception as e:
+        _close_boot_splash()
         import traceback
         traceback.print_exc()
         crash_log = BASE_DIR / "gui_crash.log"

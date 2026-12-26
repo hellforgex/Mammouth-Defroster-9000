@@ -19,7 +19,15 @@ def _resolve_and_validate_ip(hostname: str) -> str:
         for _, _, _, _, sockaddr in addr_info:
             ip_str = sockaddr[0]
             ip = ipaddress.ip_address(ip_str)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+            if (
+                not ip.is_global
+                or ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or ip.is_multicast
+                or ip.is_reserved
+                or ip.is_unspecified
+            ):
                 raise PermissionError(f"SSRF Shield: Resolved IP address '{ip_str}' for host '{hostname}' belongs to private/restricted IP range.")
         # Return first validated IP
         return addr_info[0][4][0]

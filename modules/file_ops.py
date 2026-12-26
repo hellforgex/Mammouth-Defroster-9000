@@ -51,15 +51,16 @@ def _secret_protection_enabled() -> bool:
 
 def is_secret_file(path: "str | Path") -> bool:
     """Heuristically detect credential/token files by name (and Defroster's own config files by location)."""
-    p = Path(path)
-    name = p.name.casefold()
+    raw_name = Path(path).name
+    # Strip NTFS alternate data streams (e.g. config.json::$DATA) and Windows trailing dots/spaces
+    name = raw_name.split(":", 1)[0].rstrip(" .").casefold()
     if name.endswith(SECRET_TEMPLATE_SUFFIXES):
         return False
     if any(fnmatch.fnmatch(name, pat) for pat in SECRET_FILE_PATTERNS):
         return True
     if name in SECRET_PROJECT_FILES:
         try:
-            return p.resolve().parent == BASE_DIR.resolve()
+            return Path(path).resolve().parent == BASE_DIR.resolve()
         except Exception:
             return False
     return False
